@@ -313,6 +313,19 @@ class StoreTests(unittest.TestCase):
         self.assertNotIn("-99887766", stored)
         self.assertNotIn("-11223344", stored)
 
+    def test_account_health_status_is_owner_scoped_and_stores_only_status(self) -> None:
+        account_id = self.store.add_account(101, "+15551234567", "", "session")
+        self.assertIsNone(self.store.get_account_health_status(101, account_id))
+        self.assertIsNone(self.store.update_account_health_status(202, account_id, "session_invalid", 10))
+        self.assertIsNone(self.store.get_account_health_status(202, account_id))
+        self.assertIsNone(self.store.update_account_health_status(101, account_id, "session_invalid", 11))
+        record = self.store.get_account_health_status(101, account_id)
+        self.assertEqual(record, {"status": "session_invalid", "checked_at": 11.0})
+        self.assertEqual(self.store.update_account_health_status(101, account_id, "session_valid", 12), "session_invalid")
+        self.assertEqual(self.store.get_account_health_status(101, account_id)["status"], "session_valid")
+        with self.assertRaises(ValueError):
+            self.store.update_account_health_status(101, account_id, "risk_score_12", 13)
+
     def test_missing_encryption_key_fails_closed(self) -> None:
         with self.assertRaises(RuntimeError):
             Store(str(Path(self.tmp.name) / "missing.sqlite3"), "")

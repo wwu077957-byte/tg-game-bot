@@ -188,6 +188,12 @@ class Store:
                     updated_at REAL NOT NULL,
                     FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS account_health_checks (
+                    account_id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    checked_at REAL NOT NULL,
+                    FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+                );
                 """
             )
             version = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -746,6 +752,43 @@ class Store:
                 (encoded, time.time(), account_id),
             )
             return new_ids
+
+    def update_account_health_status(
+        self, owner_id: int, account_id: int, status: str, checked_at: float | None = None
+    ) -> str | None:
+        """Store a non-sensitive health enum and return the prior status for this owner-scoped account."""
+        allowed = {"session_valid", "session_invalid", "restricted", "deactivated", "banned"}
+        if status not in allowed:
+            raise ValueError("Unsupported account health status")
+        timestamp = time.time() if checked_at is None else float(checked_at)
+        with self._connect() as conn:
+            account = conn.execute(
+                "SELECT 1 FROM accounts WHERE owner_id = ? AND id = ? AND deleted_at IS NULL",
+                (owner_id, account_id),
+            ).fetchone()
+            if not account:
+                return None
+            row = conn.execute(
+                "SELECT status FROM account_health_checks WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            previous = str(row["status"]) if row else None
+            conn.execute(
+                "INSERT INTO account_health_checks(account_id, status, checked_at) VALUES(?,?,?) "
+                "ON CONFLICT(account_id) DO UPDATE SET status = excluded.status, checked_at = excluded.checked_at",
+                (account_id, status, timestamp),
+            )
+            return previous
+
+    def get_account_health_status(self, owner_id: int, account_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT h.status, h.checked_at FROM account_health_checks h "
+                "JOIN accounts a ON a.id = h.account_id "
+                "WHERE a.owner_id = ? AND a.id = ? AND a.deleted_at IS NULL",
+                (owner_id, account_id),
+            ).fetchone()
+        return dict(row) if row else None
 
     def get_language(self, owner_id: int) -> str:
         with self._connect() as conn:

@@ -240,7 +240,7 @@ class AutoReplyBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["entities"][0].url, "tg://user?id=8351483076")
         self.assertEqual(len(query.answers), 1)
 
-    async def test_account_info_callback_rejects_non_owner(self) -> None:
+    async def test_account_info_callback_keeps_other_owners_data_isolated(self) -> None:
         message = FakeGateMessage()
         query = FakeGateQuery(f"acctinfo:{self.account_id}", message)
         update = SimpleNamespace(
@@ -249,6 +249,7 @@ class AutoReplyBotTests(unittest.IsolatedAsyncioTestCase):
             effective_chat=SimpleNamespace(type="private"),
             effective_message=message,
         )
+        self.store.mark_human_verified(202)
         lookup = AsyncMock(return_value={"id": 8351483076, "username": "v8erx", "display_name": "Nora"})
         with patch.object(bot, "read_account_identity", lookup):
             await bot.account_info_callback(update, SimpleNamespace(bot=FakeGateBot("member")))
@@ -256,6 +257,7 @@ class AutoReplyBotTests(unittest.IsolatedAsyncioTestCase):
         lookup.assert_not_awaited()
         self.assertFalse(message.replies)
         self.assertTrue(query.answers[0][1].get("show_alert"))
+        self.assertIn("找不到", query.answers[0][0][0])
 
     async def test_profile_link_entity_coexists_with_custom_emoji(self) -> None:
         bot.CUSTOM_EMOJI_ENABLED = True
@@ -295,6 +297,10 @@ class AutoReplyBotTests(unittest.IsolatedAsyncioTestCase):
         expected_routes = {
             "账号列表": "accounts",
             "My accounts": "accounts",
+            "手机号验证码": "add_start",
+            "Phone code login": "add_start",
+            "获取验证码": "login_code_command",
+            "Login codes": "login_code_command",
             "QR 登录": "qr_start",
             "QR login": "qr_start",
             "账号分组": "groups",
@@ -303,6 +309,8 @@ class AutoReplyBotTests(unittest.IsolatedAsyncioTestCase):
             "Devices": "devices",
             "2FA 状态": "twofa",
             "2FA status": "twofa",
+            "状态总览": "account_status_command",
+            "Account status": "account_status_command",
             "搜索账号": "search_prompt",
             "Search": "search_prompt",
             "自动回复": "auto_reply_entry",
@@ -514,22 +522,191 @@ class AutoReplyBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await bot.check_new_device_authorizations(client, 101, self.account_id, application))
         self.assertEqual(owner_bot.sent, [])
         client.authorizations.append(
-            SimpleNamespace(hash=-222, device_model="Firefox 150", app_name="Telegram Web", app_version="1.0", platform="Web", system_version="2.0", ip="198.51.100.7", region="State", country="Example")
+            SimpleNamespace(
+                hash=-222, device_model="Firefox 150", app_name="Telegram Web", app_version="1.0",
+                platform="Web", system_version="2.0", ip="198.51.100.7", region="State", country="Example",
+                date_created=bot.datetime(2026, 12, 2, 2, 5, tzinfo=bot.timezone.utc),
+                date_active=bot.datetime(2026, 12, 3, 1, 9, tzinfo=bot.timezone.utc),
+            )
         )
         self.assertTrue(await bot.check_new_device_authorizations(client, 101, self.account_id, application))
         self.assertEqual(len(owner_bot.sent), 1)
         text = str(owner_bot.sent[0]["text"])
-        self.assertIn("new login", text)
+        self.assertIn("new authorization", text)
         self.assertIn("Account #1", text)
         self.assertIn("Firefox 150", text)
         self.assertIn("App: Telegram Web 1.0", text)
         self.assertIn("Platform: Web 2.0", text)
+        self.assertIn("Logged in: 2026-12-02 02:05 UTC", text)
+        self.assertIn("Last active: 2026-12-03 01:09 UTC", text)
         self.assertIn("Region: State, Example", text)
-        self.assertNotIn("198.51.100.7", text)
-        chinese = bot.authorization_device_label(client.authorizations[-1], "zh")
+        self.assertIn("IP: 198.51.100.7", text)
+        client.authorizations.append(SimpleNamespace(hash=-333, device_model="Tablet"))
+        self.assertTrue(await bot.check_new_device_authorizations(client, 101, self.account_id, application))
+        self.assertEqual(len(owner_bot.sent), 2)
+        self.assertIn("Tablet", str(owner_bot.sent[1]["text"]))
+        chinese = bot.authorization_device_label(client.authorizations[-2], "zh")
         self.assertIn("应用：Telegram Web 1.0", chinese)
         self.assertIn("平台：Web 2.0", chinese)
         self.assertIn("地区：State, Example", chinese)
+        self.assertIn("IP：198.51.100.7", chinese)
+
+    async def test_account_status_overview_is_owner_scoped_and_marks_added_time(self) -> None:
+        self.store.set_language(101, "en")
+        self.store.add_account(202, "+447000000001", "Other", "other-session")
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=101),
+            effective_chat=SimpleNamespace(type="private"),
+            effective_message=FakeGateMessage(),
+        )
+        context = SimpleNamespace(bot=object())
+        status = {
+            "status": "session_valid",
+            "twofa": True,
+            "display_name": "Test Account",
+            "restriction": "unknown",
+            "device_count": 3,
+        }
+        with (
+            patch.object(bot, "require_private", new=AsyncMock(return_value=True)),
+            patch.object(bot, "inspect_account_health", new=AsyncMock(return_value=status)),
+        ):
+            await bot.account_status_command(update, context)
+
+        messages = [text for text, _ in update.effective_message.replies]
+        overview = messages[-1]
+        self.assertIn("Test Account", overview)
+        self.assertIn("+15551234567", overview)
+        self.assertIn("Added:", overview)
+        self.assertIn("Saved session is authorized", overview)
+        self.assertIn("2FA: Enabled", overview)
+        self.assertIn("Authorizations: 3", overview)
+        self.assertNotIn("+447000000001", overview)
+        self.assertIn("not Telegram's registration date", overview)
+
+    async def test_health_inspection_uses_only_returned_telegram_flags(self) -> None:
+        class FakeStatusClient:
+            async def connect(self) -> None:
+                return None
+
+            async def is_user_authorized(self) -> bool:
+                return True
+
+            async def get_me(self):
+                return SimpleNamespace(
+                    first_name="Alex", last_name="Example", restricted=True, restriction_reason=[object()]
+                )
+
+            async def __call__(self, _request: object):
+                return SimpleNamespace(has_password=True, authorizations=[object(), object()])
+
+            async def disconnect(self) -> None:
+                return None
+
+        account = self.store.get_account(101, self.account_id)
+        client = FakeStatusClient()
+        with (
+            patch.object(bot, "TelegramClient", return_value=client),
+            patch.object(bot, "StringSession", side_effect=lambda value: value),
+            patch.dict(bot.monitors, {}, clear=True),
+        ):
+            result = await bot.inspect_account_health(101, account, include_authorizations=True)
+
+        self.assertEqual(result["status"], "restricted")
+        self.assertEqual(result["restriction"], "reported")
+        self.assertTrue(result["twofa"])
+        self.assertEqual(result["display_name"], "Alex Example")
+        self.assertEqual(result["device_count"], 2)
+
+    async def test_daily_health_alerts_only_on_state_transitions(self) -> None:
+        self.store.set_language(101, "en")
+        self.store.set_alerts(101, True)
+        application = SimpleNamespace(bot=FakeNotificationBot())
+        account = self.store.get_account(101, self.account_id)
+        responses = [
+            {"status": "session_invalid"},
+            {"status": "session_invalid"},
+            {"status": "session_valid"},
+            {"status": "unknown"},
+        ]
+        semaphore = bot.asyncio.Semaphore(1)
+        with patch.object(bot, "inspect_account_health", new=AsyncMock(side_effect=responses)):
+            for _ in responses:
+                await bot.check_account_health_transition(application, 101, account, semaphore)
+
+        self.assertEqual(len(application.bot.sent), 2)
+        self.assertIn("needs reauthorization", str(application.bot.sent[0]["text"]))
+        self.assertIn("authorized again", str(application.bot.sent[1]["text"]))
+        self.assertEqual(
+            self.store.get_account_health_status(101, self.account_id)["status"],
+            "session_valid",
+        )
+
+    async def test_only_official_login_codes_forward_once_to_the_account_owner(self) -> None:
+        self.store.set_alerts(101, False)
+        config = self.store.get_auto_reply_settings(101, self.account_id)
+        config["notify_login_code"] = True
+        self.store.save_auto_reply_config(101, self.account_id, config)
+        owner_bot = FakeNotificationBot()
+        application = SimpleNamespace(bot=owner_bot)
+        event = SimpleNamespace(
+            sender_id=777000,
+            message=SimpleNamespace(id=901, out=False, message="Login code: 48261\nDo not give this code to anyone."),
+        )
+
+        self.assertTrue(await bot.handle_login_code_notification(event, 101, self.account_id, application))
+        self.assertFalse(await bot.handle_login_code_notification(event, 101, self.account_id, application))
+        self.assertFalse(await bot.handle_login_code_notification(event, 202, self.account_id, application))
+
+        self.assertEqual(len(owner_bot.sent), 1)
+        sent = owner_bot.sent[0]
+        self.assertEqual(sent["chat_id"], 101)
+        self.assertIn("48261", str(sent["text"]))
+        self.assertNotIn("Do not give this code", str(sent["text"]))
+        self.assertNotIn("+15551234567", str(sent["text"]))
+        self.assertIsNone(bot.extract_telegram_login_code("Telegram says a security alert was received."))
+
+    async def test_manual_code_lookup_reads_recent_official_message_and_never_leaks_other_owners(self) -> None:
+        class FakeLoginCodeReader:
+            def __init__(self) -> None:
+                self.peer_id = None
+
+            async def connect(self) -> None:
+                return None
+
+            async def is_user_authorized(self) -> bool:
+                return True
+
+            async def get_messages(self, peer_id: int, limit: int):
+                self.peer_id = peer_id
+                self.limit = limit
+                return [SimpleNamespace(
+                    id=902,
+                    sender_id=777000,
+                    out=False,
+                    date=bot.datetime.now(bot.timezone.utc),
+                    message="Login code: 63917",
+                )]
+
+            async def disconnect(self) -> None:
+                return None
+
+        reader = FakeLoginCodeReader()
+        message = FakeGateMessage()
+        self.store.set_language(202, "en")
+        with (
+            patch.object(bot, "TelegramClient", return_value=reader),
+            patch.object(bot, "StringSession", side_effect=lambda value: value),
+        ):
+            await bot.show_login_code(101, self.account_id, message)
+            other_owner_message = FakeGateMessage()
+            await bot.show_login_code(202, self.account_id, other_owner_message)
+
+        self.assertEqual(reader.peer_id, 777000)
+        self.assertIn("63917", message.replies[0][0])
+        self.assertIn("not found", other_owner_message.replies[0][0])
+        self.assertNotIn("63917", other_owner_message.replies[0][0])
+        self.assertNotIn("63917", str(self.store.list_audit(101, 20)))
 
     async def test_failed_new_device_notification_is_retried(self) -> None:
         config = self.store.get_auto_reply_settings(101, self.account_id)
@@ -643,9 +820,10 @@ class AutoReplyBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_keyboard, next_keyboard)
 
     async def test_first_use_requires_human_check_then_official_channel_membership(self) -> None:
+        public_user_id = 202  # Deliberately absent from ALLOWED_TELEGRAM_USER_IDS in the test environment.
         message = FakeGateMessage()
         update = SimpleNamespace(
-            effective_user=SimpleNamespace(id=101),
+            effective_user=SimpleNamespace(id=public_user_id),
             effective_chat=SimpleNamespace(type="private"),
             effective_message=message,
         )
@@ -654,13 +832,81 @@ class AutoReplyBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("人机验证", message.replies[0][0])
         self.assertEqual(gate_bot.calls, [])
 
-        self.store.mark_human_verified(101)
+        self.store.mark_human_verified(public_user_id)
         self.assertTrue(await bot.require_private(update, gate_bot))
-        self.assertEqual(gate_bot.calls, [("@dro8r", 101)])
+        self.assertEqual(gate_bot.calls, [("@dro8r", public_user_id)])
 
         not_joined_bot = FakeGateBot(status="left")
         self.assertFalse(await bot.require_private(update, not_joined_bot))
         self.assertIn("官方频道", message.replies[-1][0])
+
+    async def test_group_and_channel_updates_are_stopped_without_response(self) -> None:
+        for chat_type in ("group", "supergroup", "channel"):
+            with self.subTest(chat_type=chat_type):
+                message = FakeGateMessage()
+                update = SimpleNamespace(
+                    effective_user=SimpleNamespace(id=101),
+                    effective_chat=SimpleNamespace(type=chat_type),
+                    effective_message=message,
+                )
+                with self.assertRaises(bot.ApplicationHandlerStop):
+                    await bot.ignore_non_private_chat(update, None)
+                self.assertEqual(message.replies, [])
+
+        private_update = SimpleNamespace(effective_chat=SimpleNamespace(type="private"))
+        await bot.ignore_non_private_chat(private_update, None)
+
+    async def test_private_access_guard_is_silent_for_group_updates(self) -> None:
+        message = FakeGateMessage()
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=101),
+            effective_chat=SimpleNamespace(type="group"),
+            effective_message=message,
+        )
+
+        self.assertFalse(await bot.require_private(update, FakeGateBot()))
+        self.assertEqual(message.replies, [])
+
+    def test_non_private_update_guard_is_registered_before_other_handlers(self) -> None:
+        application = bot.Application.builder().token(bot.BOT_TOKEN).build()
+
+        bot.register_handlers(application)
+
+        self.assertIs(application.handlers[-1][0].callback, bot.ignore_non_private_chat)
+
+    async def test_public_start_reaches_human_onboarding(self) -> None:
+        public_user_id = 202  # Not included in the configured allowlist.
+        message = FakeGateMessage()
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=public_user_id, first_name="New user"),
+            effective_chat=SimpleNamespace(type="private"),
+            effective_message=message,
+        )
+
+        await bot.start(update, SimpleNamespace(bot=FakeGateBot()))
+
+        self.assertEqual(len(message.replies), 1)
+        self.assertIn("人机验证", message.replies[0][0])
+
+    async def test_public_human_challenge_can_unlock_channel_member(self) -> None:
+        public_user_id = 202  # Not included in the configured allowlist.
+        message = FakeGateMessage()
+        _prompt, _keyboard = bot.human_challenge(public_user_id, "zh")
+        answer = bot.pending_human_challenges[public_user_id][0]
+        query = FakeGateQuery(f"human:{answer}", message)
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=public_user_id),
+            effective_chat=SimpleNamespace(type="private"),
+            effective_message=message,
+            callback_query=query,
+        )
+        gate_bot = FakeGateBot(status="member")
+
+        await bot.human_captcha_callback(update, SimpleNamespace(bot=gate_bot))
+
+        self.assertTrue(self.store.is_human_verified(public_user_id))
+        self.assertEqual(gate_bot.calls, [("@dro8r", public_user_id)])
+        self.assertIn("人机验证和频道验证都已通过", message.replies[-1][0])
 
     async def test_auto_reply_callback_shows_onboarding_without_unauthorized_alert(self) -> None:
         message = FakeGateMessage()
@@ -714,6 +960,42 @@ class AutoReplyBotTests(unittest.IsolatedAsyncioTestCase):
         await bot.handle_auto_reply_event(from_bot, 101, self.account_id, client)
         self.assertEqual(client.sent, [])
         self.assertEqual(self.store.auto_reply_pending_count(101, self.account_id), 0)
+
+
+    async def test_shutdown_awaits_background_tasks_before_disconnecting_clients(self) -> None:
+        stopped = bot.asyncio.Event()
+
+        async def wait_forever() -> None:
+            try:
+                await bot.asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        class ShutdownClient:
+            def __init__(self) -> None:
+                self.disconnected = False
+
+            async def disconnect(self) -> None:
+                self.disconnected = True
+
+        client = ShutdownClient()
+        monitor_task = bot.asyncio.create_task(wait_forever())
+        health_task = bot.asyncio.create_task(wait_forever())
+        previous_health_task = bot.account_health_task
+        try:
+            with (
+                patch.dict(bot.monitors, {(101, self.account_id): (client, monitor_task)}, clear=True),
+                patch.dict(bot.flows, {}, clear=True),
+            ):
+                bot.account_health_task = health_task
+                await bot.on_shutdown(SimpleNamespace())
+
+                self.assertTrue(health_task.cancelled())
+                self.assertTrue(monitor_task.cancelled())
+                self.assertTrue(stopped.is_set())
+                self.assertTrue(client.disconnected)
+        finally:
+            bot.account_health_task = previous_health_task
 
 
 if __name__ == "__main__":

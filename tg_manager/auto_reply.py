@@ -30,6 +30,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "notify_private_messages": False,
     "notify_auto_reply_sent": False,
     "notify_new_device": False,
+    "notify_login_code": False,
 }
 
 SCENE_LABELS = {
@@ -81,7 +82,13 @@ def normalize_config(config: dict[str, Any] | None) -> dict[str, Any]:
     result["scene_mode"] = result.get("scene_mode") if result.get("scene_mode") in {"auto", "sales"} else "auto"
     result["cooldown_seconds"] = _clamp_int(result.get("cooldown_seconds"), 1800, 0, 86400)
     result["daily_cap"] = _clamp_int(result.get("daily_cap"), 3, 0, 20)
-    for key in ("contextual_replies", "notify_private_messages", "notify_auto_reply_sent", "notify_new_device"):
+    for key in (
+        "contextual_replies",
+        "notify_private_messages",
+        "notify_auto_reply_sent",
+        "notify_new_device",
+        "notify_login_code",
+    ):
         result[key] = result.get(key) is True
     return result
 

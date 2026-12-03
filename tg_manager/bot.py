@@ -25,16 +25,21 @@ from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 from telethon import TelegramClient, events, functions, types
 from telethon.errors import (
     FloodWaitError,
     PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    PhoneNumberInvalidError,
     SessionPasswordNeededError,
 )
 from telethon.sessions import StringSession
@@ -42,8 +47,14 @@ from telethon.sessions import StringSession
 from .storage import Store
 from .auto_reply import SCENE_LABELS, choose_scene, local_datetime, normalize_config, offline_reason, render_template, scene_labels
 from .ai_reply import generate_contextual_reply
-from .security import is_allowed_user_id, parse_allowed_user_ids
 from .picker import build_account_picker, parse_picker_callback
+from .countries import (
+    PhoneInputError,
+    all_countries,
+    get_country,
+    normalize_phone_for_country,
+    search_countries,
+)
 
 load_dotenv()
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -54,9 +65,9 @@ API_ID_RAW = os.getenv("TELEGRAM_API_ID", "").strip()
 API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
 DB_PATH = os.getenv("DATABASE_PATH", "data/tg_manager.sqlite3").strip()
 SESSION_KEY = os.getenv("SESSION_ENCRYPTION_KEY", "").strip()
+POLLING_ENABLED = os.getenv("POLLING_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash").strip() or "deepseek-flash"
-ALLOWED_TELEGRAM_USER_IDS = parse_allowed_user_ids(os.getenv("ALLOWED_TELEGRAM_USER_IDS"))
 
 if not BOT_TOKEN or not API_ID_RAW or not API_HASH or not SESSION_KEY:
     raise RuntimeError("Set BOT_TOKEN, TELEGRAM_API_ID, TELEGRAM_API_HASH and SESSION_ENCRYPTION_KEY in .env")
@@ -67,12 +78,22 @@ except ValueError as exc:
 
 store = Store(DB_PATH, SESSION_KEY)
 
-# Conversation state and client objects are intentionally memory-only. QR-login
-# 2FA passwords are never written to SQLite or logs.
+# Conversation state, OTPs, and client objects are intentionally memory-only.
+# OTPs and 2FA passwords are never written to SQLite or logs.
 @dataclass
 class Flow:
     state: str
+    login_method: str | None = None
     client: TelegramClient | None = None
+    phone: str | None = None
+    phone_code_hash: str | None = None
+    selected_country: str | None = None
+    country_matches: list[str] = field(default_factory=list)
+    country_page: int = 0
+    current_code_type: Any = None
+    next_code_type: Any = None
+    resend_ready_at: float = 0.0
+    resend_attempts: int = 0
     qr_login: Any = None
     task: asyncio.Task | None = None
     started_at: float = field(default_factory=time.monotonic)
@@ -88,6 +109,7 @@ class AutoFlow:
 
 
 FLOW_TTL_SECONDS = 600
+COUNTRY_PAGE_SIZE = 8
 
 
 def flow_is_expired(flow: Flow) -> bool:
@@ -102,8 +124,14 @@ auto_reply_locks: dict[tuple[int, int], asyncio.Lock] = {}
 auto_sending_peers: set[tuple[int, int]] = set()
 private_message_notifications: set[tuple[int, int, int]] = set()
 recent_device_alerts: dict[tuple[int, int], float] = {}
+login_code_notifications: set[tuple[int, int, int]] = set()
+account_health_task: asyncio.Task | None = None
 NEW_DEVICE_FALLBACK_POLL_SECONDS = 60
-AUTO_NOTIFICATION_KEYS = ("notify_private_messages", "notify_auto_reply_sent", "notify_new_device")
+LOGIN_CODE_RECENCY_SECONDS = 15 * 60
+ACCOUNT_HEALTH_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
+ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS = 8
+ACCOUNT_HEALTH_CHECK_CONCURRENCY = 3
+AUTO_NOTIFICATION_KEYS = ("notify_private_messages", "notify_auto_reply_sent", "notify_new_device", "notify_login_code")
 
 
 def has_account_notifications(config: dict[str, Any] | None) -> bool:
@@ -186,6 +214,8 @@ def make_keyboard_button(text: str) -> KeyboardButton:
 def normalize_menu_text(text: str) -> str:
     """Match both Unicode-icon and custom-emoji reply-keyboard button text."""
     text = canonicalize_ui_icon((text or "").strip())
+    if text.startswith("🔢 "):
+        return text[len("🔢 "):].strip()
     icon = _leading_icon(text)
     return icon[2].strip() if icon else text
 
@@ -289,39 +319,9 @@ async def send_ui_message(bot: Any, **kwargs: Any) -> Any:
 
 async def verify_custom_emoji_support(application: Application) -> bool:
     global CUSTOM_EMOJI_ENABLED
+    # The bot is public; never send a startup probe to an arbitrary user's chat.
     CUSTOM_EMOJI_ENABLED = False
-    owner_id = next(
-        (user_id for user_id in sorted(store.active_owner_ids()) if is_allowed_user_id(user_id, ALLOWED_TELEGRAM_USER_IDS)),
-        None,
-    )
-    if owner_id is None:
-        return False
-    icon = "✅"
-    entity = MessageEntity(
-        MessageEntity.CUSTOM_EMOJI,
-        offset=0,
-        length=len(icon.encode("utf-16-le")) // 2,
-        custom_emoji_id=CUSTOM_EMOJI_IDS[icon],
-    )
-    button = InlineKeyboardButton("Test", callback_data="emoji:probe", icon_custom_emoji_id=CUSTOM_EMOJI_IDS[icon])
-    try:
-        sent = await application.bot.send_message(
-            chat_id=owner_id,
-            text=icon,
-            entities=[entity],
-            reply_markup=InlineKeyboardMarkup([[button]]),
-        )
-        CUSTOM_EMOJI_ENABLED = True
-        message_id = getattr(sent, "message_id", None)
-        if message_id:
-            try:
-                await application.bot.delete_message(chat_id=owner_id, message_id=message_id)
-            except Exception:
-                pass
-        return True
-    except Exception as exc:
-        log.info("Telegram iOS Icons unavailable (%s); using Unicode fallback", type(exc).__name__)
-        return False
+    return False
 
 
 def ui_text(language: str, chinese: str, english: str) -> str:
@@ -356,9 +356,11 @@ def menu_for(language: str) -> ReplyKeyboardMarkup:
     if language == "en":
         rows = [
             ["👤 My accounts"],
-            ["🔒 QR login"],
+            ["🔒 QR login", "📱 Phone code login"],
+            ["🔢 Login codes"],
             ["🗂 Groups", "🖥 Devices"],
-            ["🛡 2FA status", "🔎 Search"],
+            ["🛡 2FA status", "🔐 Account status"],
+            ["🔎 Search"],
             ["💬 Auto-reply", "🔔 Safety alerts"],
             ["🗂 Activity", "❌ Trash"],
             [ui_text(language, '🌐 语言 / Language', '🌐 Language'), "❓ Help"],
@@ -367,9 +369,11 @@ def menu_for(language: str) -> ReplyKeyboardMarkup:
     else:
         rows = [
             ["👤 账号列表"],
-            ["🔒 QR 登录"],
+            ["🔒 QR 登录", "📱 手机号验证码"],
+            ["🔢 获取验证码"],
             ["🗂 账号分组", "🖥 设备会话"],
-            ["🛡 2FA 状态", "🔎 搜索账号"],
+            ["🛡 2FA 状态", "🔐 状态总览"],
+            ["🔎 搜索账号"],
             [ui_text(language, '💬 自动回复', '💬 Auto-reply'), ui_text(language, '🔔 通知与健康', '🔔 Safety alerts & health')],
             [ui_text(language, '🗂 操作记录', '🗂 Activity'), ui_text(language, '❌ 回收站', '❌ Trash')],
             [ui_text(language, '🌐 语言 / Language', '🌐 Language'), "❓ 帮助"],
@@ -386,8 +390,136 @@ def menu_for_user(user_id: int) -> ReplyKeyboardMarkup:
     return menu_for(store.get_language(user_id))
 
 
+def country_start_keyboard(language: str) -> InlineKeyboardMarkup:
+    labels = [
+        (("美国", "United States"), "+1", "US"),
+        (("加拿大", "Canada"), "+1", "CA"),
+        (("中国", "China"), "+86", "CN"),
+        (("英国", "United Kingdom"), "+44", "GB"),
+    ]
+    rows = []
+    for index in range(0, len(labels), 2):
+        rows.append([
+            make_inline_button(
+                f"{names[0] if language == 'zh' else names[1]} {calling_code}",
+                callback_data=f"ctry:select:{region}",
+            )
+            for names, calling_code, region in labels[index : index + 2]
+        ])
+    rows.append([
+        make_inline_button(
+            ui_text(language, "🔎 搜索国家/地区", "🔎 Search countries/regions"),
+            callback_data="ctry:search",
+        )
+    ])
+    rows.append([
+        make_inline_button(
+            ui_text(language, "🌍 浏览全部国家/地区", "🌍 Browse all countries/regions"),
+            callback_data="ctry:all:0",
+        )
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def country_results_keyboard(regions: list[str], page: int, language: str) -> InlineKeyboardMarkup:
+    total_pages = max(1, (len(regions) + COUNTRY_PAGE_SIZE - 1) // COUNTRY_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    rows = []
+    for region in regions[page * COUNTRY_PAGE_SIZE : (page + 1) * COUNTRY_PAGE_SIZE]:
+        country = get_country(region)
+        if country:
+            name = country.name if language == "zh" else country.english_name
+            rows.append([
+                make_inline_button(
+                    f"{name} {country.calling_code}",
+                    callback_data=f"ctry:select:{country.region}",
+                )
+            ])
+    navigation = []
+    if page > 0:
+        navigation.append(make_inline_button("‹ 上一页" if language == "zh" else "‹ Previous", callback_data=f"ctry:page:{page - 1}"))
+    if page + 1 < total_pages:
+        navigation.append(make_inline_button("下一页 ›" if language == "zh" else "Next ›", callback_data=f"ctry:page:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([
+        make_inline_button(
+            "🔎 重新搜索" if language == "zh" else "🔎 Search again",
+            callback_data="ctry:search",
+        )
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def code_delivery_guidance(code_type: Any, language: str) -> str:
+    if isinstance(code_type, types.auth.SentCodeTypeApp):
+        return ui_text(language, "投递方式：Telegram 官方服务消息。请在该账号其他已登录设备上查看与 777000 的对话。", "Delivery: Telegram service message. Check the chat with 777000 on another device already logged into this account.")
+    if isinstance(code_type, types.auth.SentCodeTypeSms):
+        return ui_text(language, "投递方式：短信。请检查此号码对应的 SIM 卡、拦截箱及双卡收件卡槽。", "Delivery: SMS. Check the SIM for this number, blocked messages, and the correct SIM slot on dual-SIM phones.")
+    if isinstance(code_type, types.auth.SentCodeTypeCall):
+        return ui_text(language, "投递方式：语音电话。请接听来电并按语音提示记录验证码。", "Delivery: phone call. Answer the call and note the code as instructed.")
+    if isinstance(code_type, types.auth.SentCodeTypeFlashCall):
+        pattern = getattr(code_type, "pattern", "")
+        extra = f" Telegram 返回的来电匹配规则：{pattern}。" if pattern and language == "zh" else (f" Telegram's caller-ID pattern: {pattern}." if pattern else "")
+        return ("投递方式：闪呼，电话可能响一声后挂断；按 Telegram 要求核对来电号码。" if language == "zh" else "Delivery: flash call, which may ring once and end; follow Telegram's caller-ID instructions.") + extra
+    if isinstance(code_type, types.auth.SentCodeTypeMissedCall):
+        return ui_text(language, "投递方式：未接来电。查看来电记录，并按 Telegram 要求使用号码末尾数字。", "Delivery: missed call. Check call history and use the ending digits as Telegram instructs.")
+    if isinstance(code_type, types.auth.SentCodeTypeEmailCode):
+        pattern = getattr(code_type, "email_pattern", "")
+        return ui_text(language, f"投递方式：邮箱。Telegram 显示的地址：{pattern}。" if pattern else "投递方式：邮箱。请检查 Telegram 账号绑定的登录邮箱。", f"Delivery: email. Telegram shows: {pattern}." if pattern else "Delivery: email. Check the login email linked to this Telegram account.")
+    if isinstance(code_type, types.auth.SentCodeTypeSmsWord):
+        return ui_text(language, "投递方式：短信单词码；请原样输入短信中的单词。", "Delivery: SMS word code; enter the word exactly as received.")
+    if isinstance(code_type, types.auth.SentCodeTypeSmsPhrase):
+        return ui_text(language, "投递方式：短信短语码；请原样输入短信中的完整短语。", "Delivery: SMS phrase code; enter the full phrase exactly as received.")
+    if isinstance(code_type, types.auth.SentCodeTypeFragmentSms):
+        return ui_text(language, "投递方式：Telegram 指向 Fragment。本 Bot 不会访问外部钱包/网站；请按官方客户端提示继续，或改用二维码登录。", "Delivery: Telegram points to Fragment. This bot will not access external wallets or websites; continue in Telegram's official client or use QR login.")
+    if isinstance(code_type, types.auth.SentCodeTypeFirebaseSms):
+        return ui_text(language, "投递方式：Telegram 官方移动端 Firebase 验证，需要官方应用设备证明，Bot 无法代办。仅当 Telegram 提供下一通道时才可等待后手动重发，否则请用官方客户端或二维码登录。", "Delivery: Telegram's mobile Firebase verification requires official-app device attestation, which this bot cannot provide. Resend manually only if Telegram supplies a next delivery method; otherwise use the official client or QR login.")
+    if isinstance(code_type, types.auth.SentCodeTypeSetUpEmailRequired):
+        return ui_text(language, "Telegram 要求先设置或验证登录邮箱；请在官方客户端完成后再重新开始。", "Telegram requires a login email to be set up or verified first; complete that in the official client before restarting.")
+    return ui_text(language, "Telegram 返回了此 Bot 不支持的投递方式；请在官方客户端继续，或改用二维码登录。", "Telegram returned a delivery method this bot does not support; continue in the official client or use QR login.")
+
+
+def code_type_label(code_type: Any, language: str) -> str:
+    labels = {
+        "CodeTypeSms": ("短信", "SMS"),
+        "CodeTypeCall": ("语音电话", "phone call"),
+        "CodeTypeFlashCall": ("闪呼", "flash call"),
+        "CodeTypeMissedCall": ("未接来电", "missed call"),
+        "CodeTypeFragmentSms": ("Fragment", "Fragment"),
+    }
+    pair = labels.get(type(code_type).__name__)
+    return (pair[0] if language == "zh" else pair[1]) if pair else f"Telegram {type(code_type).__name__}"
+
+
+def phone_input_error_text(error: PhoneInputError, language: str) -> str:
+    if language == "zh":
+        return str(error)
+    message = str(error)
+    if "分机号" in message:
+        return "Send the mobile number only; extensions are not supported."
+    if "更像是" in message:
+        return "This number appears to belong to a different country/region. Check the number or select the correct region."
+    if "有效号码范围" in message:
+        return "This number is not in a recognized valid range for the selected country/region. Check it or select another region."
+    if "长度或结构" in message:
+        return "The number length or structure does not match the selected country/region. Check it or select another region."
+    if "只能包含数字" in message:
+        return "Use digits and ordinary phone separators only; an international number may start with +."
+    if "无法按所选" in message:
+        return "The number could not be parsed for the selected country/region. Check it or select another region."
+    return "The selected country/region is not supported. Select another region."
+
+
 def is_private(update: Update) -> bool:
     return bool(update.effective_chat and update.effective_chat.type == "private" and update.effective_user)
+
+
+async def ignore_non_private_chat(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Stop every group/supergroup/channel update before any handler can reply."""
+    chat = update.effective_chat
+    if chat and chat.type != "private":
+        raise ApplicationHandlerStop
 
 
 def is_channel_member(member: Any) -> bool:
@@ -421,9 +553,7 @@ def human_challenge(user_id: int, language: str) -> tuple[str, InlineKeyboardMar
 async def human_captcha_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     user = update.effective_user
-    if not query or not user or not is_allowed_user_id(user.id, ALLOWED_TELEGRAM_USER_IDS) or not is_private(update):
-        if query:
-            await query.answer(ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '无权使用 / Not allowed', 'Not allowed'), show_alert=True)
+    if not query or not user or not is_private(update):
         return
     if store.is_human_verified(user.id):
         await query.answer(ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '已验证 / Already verified', 'Already verified'))
@@ -476,9 +606,7 @@ async def language_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 async def language_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     user = update.effective_user
-    if not query or not user or not is_allowed_user_id(user.id, ALLOWED_TELEGRAM_USER_IDS) or not is_private(update):
-        if query:
-            await query.answer(ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '无权使用 / Not allowed', 'Not allowed'), show_alert=True)
+    if not query or not user or not is_private(update):
         return
     if not await require_private(update, context.bot):
         await query.answer()
@@ -500,9 +628,7 @@ async def language_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 async def channel_check_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     user = update.effective_user
-    if not query or not user or not is_allowed_user_id(user.id, ALLOWED_TELEGRAM_USER_IDS) or not is_private(update):
-        if query:
-            await query.answer(ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '无权使用 / Not allowed', 'Not allowed'), show_alert=True)
+    if not query or not user or not is_private(update):
         return
     if not await require_private(update, context.bot):
         await query.answer()
@@ -528,11 +654,9 @@ def consume_qr_login_cooldown(user_id: int) -> int:
 
 async def require_private(update: Update, bot: Any) -> bool:
     user = update.effective_user
-    if not user or not is_allowed_user_id(user.id, ALLOWED_TELEGRAM_USER_IDS):
+    if not user:
         return False
     if not is_private(update):
-        if update.effective_message:
-            await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '为保护账号隐私，请只在机器人私聊中操作。', 'To protect account privacy, use the bot only in a private chat.'))
         return False
     if not store.is_human_verified(user.id):
         question, keyboard = human_challenge(user.id, store.get_language(user.id))
@@ -561,9 +685,7 @@ async def require_private(update: Update, bot: Any) -> bool:
 
 async def require_callback_access(update: Update, query: Any, bot: Any) -> bool:
     user = update.effective_user
-    if not user or not is_allowed_user_id(user.id, ALLOWED_TELEGRAM_USER_IDS) or not is_private(update):
-        language = store.get_language(user.id) if user else "zh"
-        await query.answer(ui_text(language, '无权使用此机器人。', 'You are not authorized to use this bot.'), show_alert=True)
+    if not user or not is_private(update):
         return False
     if not await require_private(update, bot):
         await query.answer()
@@ -590,7 +712,7 @@ async def delete_user_input(update: Update) -> bool:
 async def send_secret_handling_note(update: Update, removed: bool) -> None:
     if not removed and update.effective_message:
         await reply_ui_text(update.effective_message,
-            ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '我没有把这段输入写入账号数据库或日志；Telegram 未允许机器人删除该消息。请你手动删除刚才的 2FA 密码消息。', 'I did not write this input to the account database or logs; Telegram did not allow the bot to delete this message. Please manually delete the 2FA password message you just sent in the chat.')
+            ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '我没有把这段验证码/密码写入账号数据库或日志；Telegram 未允许机器人删除该消息。请你手动删除刚才的消息。', 'I did not write this verification code or password to the account database or logs; Telegram did not allow the bot to delete this message. Please delete the message manually.')
         )
 
 
@@ -707,12 +829,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if language == "en":
         greeting = (
             f"🔐 TGVault account manager\nHi, {name}. You can only see and manage accounts you added.\n\n"
-            "Login is QR-only. Before login, the bot explains the risks and asks for your consent. 2FA passwords are not saved.\n"
+            "Choose phone verification-code login where Telegram permits (/add), or QR login (/qr). Before either method, the bot explains the risks and asks for your consent. Verification codes and 2FA passwords are not saved.\n"
             "Use the menu below, or send /help."
         )
     else:
         greeting = (
-            ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '🔐 多情Yon账号管理\n你好，{0}。每位使用者只能看到和操作自己添加的账号。\n\n账号登录仅支持二维码；登录前会说明托管风险并请求你的明确同意。2FA 密码不会写入数据库或日志。\n选择下方菜单，或发送 /help 查看命令。', '🔐 TGVault account manager\nHi, {0}. Each user can only see and manage accounts they added.\n\nAccount login is QR-only. Before login, the bot explains the custodial risks and asks for your explicit consent. 2FA passwords are not written to the database or logs.\nChoose an option below, or send /help to view commands.').format(name)
+            ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '🔐 多情Yon账号管理\n你好，{0}。每位使用者只能看到和操作自己添加的账号。\n\n可使用 /add 通过手机号验证码登录（Telegram 允许时），或用 /qr 扫描二维码登录。每种方式都会先说明托管风险并请求你的明确同意；验证码和 2FA 密码不会写入数据库或日志。\n选择下方菜单，或发送 /help 查看命令。', '🔐 TGVault account manager\nHi, {0}. Each user can only see and manage accounts they added.\n\nChoose phone verification-code login where Telegram permits (/add), or QR login (/qr). Both methods explain the custody risks and ask for your explicit consent first; verification codes and 2FA passwords are not stored.\nChoose an option below, or send /help to view commands.').format(name)
         )
     await reply_ui_text(update.effective_message,
         greeting,
@@ -726,7 +848,7 @@ async def accounts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rows = store.list_accounts(owner_id(update))
     language = store.get_language(owner_id(update))
     if not rows:
-        await reply_ui_text(update.effective_message, ui_text(language, '目前没有已添加的账号。使用 /qr 扫描二维码添加本人账号。', 'You have no accounts yet. Use /qr to add your own account by scanning a QR code.'), reply_markup=menu_for_user(owner_id(update)))
+        await reply_ui_text(update.effective_message, ui_text(language, '目前没有已添加的账号。使用 /add 通过手机号验证码登录，或 /qr 扫描二维码添加本人账号。', 'You have no accounts yet. Use /add for phone-code login or /qr to add your own account by scanning a QR code.'), reply_markup=menu_for_user(owner_id(update)))
         return
     user_id = owner_id(update)
     semaphore = asyncio.Semaphore(3)
@@ -791,14 +913,31 @@ async def account_info_callback(update: Update, context: ContextTypes.DEFAULT_TY
     store.audit(user.id, "account_profile_viewed", account_id, "username and Telegram ID")
 
 
+async def add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_private(update, context.bot):
+        return
+    user_id = owner_id(update)
+    await cleanup_flow(user_id)
+    flows[user_id] = Flow(state="consent", login_method="phone")
+    language = store.get_language(user_id)
+    await reply_ui_text(
+        update.effective_message,
+        ui_text(
+            language,
+            "手机号验证码登录前的重要说明：Bot 和服务器运营者能够访问可用的 Telegram 登录会话，并可借此访问该账号允许的 Telegram 功能。会话虽加密存储，但这不是端到端加密；请只在你信任运营者和服务器时继续，并且只登录你本人拥有的账号。\n\n如理解并同意，请发送 /consent；否则发送 /cancel。",
+            "Important notice before phone-code login: the bot and server operator can access available Telegram login sessions and may use them to access the Telegram functions permitted for that account. Although the session is encrypted at rest, this is not end-to-end encryption. Continue only if you trust the operator and server, and log in only to an account you own.\n\nIf you understand and agree, send /consent; otherwise send /cancel.",
+        ),
+    )
+
+
 async def qr_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_private(update, context.bot):
         return
     user_id = owner_id(update)
     flow = flows.get(user_id)
-    if not flow or flow.state != "qr_authorized":
+    if not flow or flow.state != "qr_authorized" or flow.login_method != "qr":
         await cleanup_flow(user_id)
-        flows[user_id] = Flow(state="consent")
+        flows[user_id] = Flow(state="consent", login_method="qr")
         await reply_ui_text(update.effective_message,
             ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '二维码登录前的重要说明：Bot 和服务器运营者能够访问可用的 Telegram 登录会话，并可借此访问该账号允许的 Telegram 功能。会话虽加密存储，但这不是端到端加密；请只在你信任运营者和服务器时继续，并且只登录你本人拥有的账号。\n\n如理解并同意，请发送 /consent；否则发送 /cancel。', 'Important notice before QR login: The bot and server operator can access available Telegram login sessions and may use them to access the Telegram functions permitted for that account. Although the session is stored encrypted, this is not end-to-end encryption; continue only if you trust the operator and server, and log in only to an account you own.\n\nIf you understand and agree, send /consent; otherwise send /cancel.')
         )
@@ -835,6 +974,103 @@ async def qr_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception:
         await cleanup_flow(user_id)
         await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '无法启动二维码登录，请稍后重试。', 'Unable to start QR login. Please try again later.'))
+
+
+async def country_picker_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return
+    if not await require_callback_access(update, query, context.bot):
+        return
+
+    user_id = user.id
+    language = store.get_language(user_id)
+    flow = flows.get(user_id)
+    data = query.data or ""
+    if not flow or flow.login_method != "phone":
+        await query.answer(ui_text(language, "手机号登录流程已过期，请发送 /add。", "Phone login has expired. Send /add to restart."), show_alert=True)
+        return
+    if flow_is_expired(flow):
+        await cleanup_flow(user_id)
+        await query.answer(ui_text(language, "登录流程已过期，请重新发送 /add。", "The login flow expired. Send /add to restart."), show_alert=True)
+        return
+
+    if data == "ctry:change":
+        if flow.state != "phone":
+            await query.answer(ui_text(language, "当前不能更换国家/地区。", "You cannot change the country/region at this step."), show_alert=True)
+            return
+        flow.state = "country"
+        flow.selected_country = None
+        flow.country_matches = ["US", "CA", "CN", "GB"]
+        flow.country_page = 0
+        await query.answer()
+        if query.message:
+            await query.edit_message_text(
+                ui_text(language, "重新选择号码所属国家/地区：", "Select the country/region for the number again:"),
+                reply_markup=country_start_keyboard(language),
+            )
+        return
+    if flow.state not in {"country", "country_results"}:
+        await query.answer(ui_text(language, "国家选择已过期，请重新发送 /add。", "Country selection expired. Send /add to restart."), show_alert=True)
+        return
+    if data == "ctry:search":
+        flow.state = "country_search"
+        await query.answer()
+        if query.message:
+            await query.edit_message_text(ui_text(language, "请发送国家/地区名称（中文或英文）或国际区号，例如 +1。", "Send a country/region name or calling code, for example +1."))
+        return
+    if data == "ctry:all:0":
+        flow.country_matches = [country.region for country in all_countries()]
+        flow.country_page = 0
+        flow.state = "country_results"
+    elif data.startswith("ctry:page:"):
+        try:
+            page = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            await query.answer(ui_text(language, "页面无效。", "Invalid page."), show_alert=True)
+            return
+        pages = max(1, (len(flow.country_matches) + COUNTRY_PAGE_SIZE - 1) // COUNTRY_PAGE_SIZE)
+        if page < 0 or page >= pages:
+            await query.answer(ui_text(language, "页面已过期，请重新搜索。", "Page expired. Search again."), show_alert=True)
+            return
+        flow.country_page = page
+        flow.state = "country_results"
+    elif data.startswith("ctry:select:"):
+        region = data.rsplit(":", 1)[1].upper()
+        if region not in flow.country_matches or not get_country(region):
+            await query.answer(ui_text(language, "国家选择无效或已过期。", "Invalid or expired country selection."), show_alert=True)
+            return
+        country = get_country(region)
+        assert country is not None
+        flow.selected_country = region
+        flow.state = "phone"
+        flow.started_at = time.monotonic()
+        await query.answer(ui_text(language, "已选择", "Selected"))
+        if query.message:
+            name = country.name if language == "zh" else country.english_name
+            await query.edit_message_text(
+                ui_text(
+                    language,
+                    f"已选择：{name}（{country.calling_code}）。\n请发送手机号，可输入本地格式，也可输入以 + 开头的完整国际号码。美国与加拿大虽共用 +1，仍会按号段校验。发送 /cancel 可取消。",
+                    f"Selected: {name} ({country.calling_code}).\nSend the phone number in local format or as a full international number starting with +. The US and Canada share +1, so the number plan will also be checked. Send /cancel to cancel.",
+                ),
+                reply_markup=InlineKeyboardMarkup([[
+                    make_inline_button(ui_text(language, "更换国家/地区", "Change country/region"), callback_data="ctry:change")
+                ]]),
+            )
+        return
+    else:
+        await query.answer(ui_text(language, "按钮无效或已过期。", "Invalid or expired button."), show_alert=True)
+        return
+
+    pages = max(1, (len(flow.country_matches) + COUNTRY_PAGE_SIZE - 1) // COUNTRY_PAGE_SIZE)
+    await query.answer()
+    if query.message:
+        await query.edit_message_text(
+            ui_text(language, "请选择国家/地区（第 {0}/{1} 页）：", "Choose a country/region (page {0}/{1}):").format(flow.country_page + 1, pages),
+            reply_markup=country_results_keyboard(flow.country_matches, flow.country_page, language),
+        )
 
 
 async def qr_refresh_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -955,13 +1191,28 @@ async def consent_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     user_id = owner_id(update)
     flow = flows.get(user_id)
-    if not flow or flow.state != "consent":
+    if not flow or flow.state != "consent" or flow.login_method not in {"phone", "qr"}:
         await reply_ui_text(update.effective_message,
-            ui_text(store.get_language(user_id), '当前没有等待确认的二维码登录流程。请先发送 /qr。', 'There is no QR login awaiting confirmation. Send /qr first.')
+            ui_text(store.get_language(user_id), '当前没有等待确认的登录流程。请发送 /add 使用手机号验证码，或发送 /qr 使用二维码。', 'There is no login awaiting confirmation. Send /add for phone-code login or /qr for QR login.')
+        )
+        return
+    flow.started_at = time.monotonic()
+    if flow.login_method == "phone":
+        flow.state = "country"
+        flow.country_matches = ["US", "CA", "CN", "GB"]
+        flow.country_page = 0
+        language = store.get_language(user_id)
+        await reply_ui_text(
+            update.effective_message,
+            ui_text(
+                language,
+                "➕ 添加本人 Telegram 账号\n先选择号码所属国家/地区；你也可以搜索中文名、英文名或国际区号。美国和加拿大共用 +1，稍后仍会按号段核对。",
+                "➕ Add your own Telegram account\nFirst choose the country/region for the number. You can also search by local/English name or calling code. The US and Canada share +1; the number plan will be checked as well.",
+            ),
+            reply_markup=country_start_keyboard(language),
         )
         return
     flow.state = "qr_authorized"
-    flow.started_at = time.monotonic()
     await qr_start(update, context)
 
 
@@ -1010,7 +1261,7 @@ async def finish_login(user_id: int, flow: Flow, application: Application, phone
         if not phone:
             raise RuntimeError("Telegram did not return an account phone number")
         session_string = StringSession.save(flow.client.session)
-        auth_scope = "qr"
+        auth_scope = flow.phone or "qr"
         store.clear_auth_attempts(user_id, "code", auth_scope)
         store.clear_auth_attempts(user_id, "password", auth_scope)
         account_id = store.add_account(user_id, phone, "", session_string)
@@ -1019,7 +1270,7 @@ async def finish_login(user_id: int, flow: Flow, application: Application, phone
         await send_ui_message(
             application.bot,
             chat_id=user_id,
-            text=ui_text(store.get_language(user_id), '✅ 已安全添加账号 #{0}（{1}）。会话已加密保存；2FA 密码不会保存。', '✅ Account #{0} ({1}) was added securely. The session is stored encrypted; 2FA passwords are not saved.').format(account_id, display)
+            text=ui_text(store.get_language(user_id), '✅ 已安全添加账号 #{0}（{1}）。会话已加密保存；验证码和 2FA 密码不会保存。', '✅ Account #{0} ({1}) was added securely. The session is stored encrypted; verification codes and 2FA passwords are not saved.').format(account_id, display)
             + (ui_text(store.get_language(user_id), '安全登录提醒已开启。', 'Secure login alerts are enabled.') if alerts else ui_text(store.get_language(user_id), '安全登录提醒当前关闭。', 'Secure login alerts are currently disabled.')),
             reply_markup=menu_for_user(user_id),
         )
@@ -1040,6 +1291,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     menu_handlers = {
         "账号列表": accounts,
         "My accounts": accounts,
+        "手机号验证码": add_start,
+        "Phone code login": add_start,
+        "获取验证码": login_code_command,
+        "Login codes": login_code_command,
         "QR 登录": qr_start,
         "QR login": qr_start,
         "账号分组": groups,
@@ -1050,6 +1305,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         "2FA status": twofa,
         "🛡 2FA 状态": twofa,
         "🛡 2FA status": twofa,
+        "状态总览": account_status_command,
+        "Account status": account_status_command,
+        "🔐 状态总览": account_status_command,
+        "🔐 Account status": account_status_command,
         "搜索账号": search_prompt,
         "Search": search_prompt,
         "自动回复": auto_reply_entry,
@@ -1162,24 +1421,125 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if flow_is_expired(flow):
         expired_state = flow.state
         await cleanup_flow(user_id)
-        if expired_state in {"consent", "qr_authorized", "qr_wait", "qr_password"}:
+        if expired_state in {"consent", "country", "country_search", "country_results", "phone", "code", "password", "qr_authorized", "qr_wait", "qr_password"}:
             await reply_ui_text(update.effective_message,
-                ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '二维码登录流程已过期，请重新发送 /qr 并再次确认风险。', 'The QR login flow has expired. Send /qr again and confirm the risks.')
+                ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '登录流程已过期。请重新发送 /add 使用手机号验证码，或 /qr 使用二维码，并再次确认风险。', 'The login flow expired. Send /add for phone-code login or /qr for QR login, then confirm the risks again.')
             )
         else:
             await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '操作已超时取消，请重新开始。', 'The operation timed out and was canceled; start again.'))
         return
     if flow.state == "consent":
-        await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '若你理解并接受上面的托管风险，请发送 /consent 继续二维码登录；否则发送 /cancel。', 'If you understand and accept the custody risks above, send /consent to continue QR login; otherwise send /cancel.'))
+        method = "手机号验证码" if flow.login_method == "phone" else "二维码"
+        method_en = "phone-code" if flow.login_method == "phone" else "QR"
+        await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", f'若你理解并接受上面的托管风险，请发送 /consent 继续{method}登录；否则发送 /cancel。', f'If you understand and accept the custody risks above, send /consent to continue {method_en} login; otherwise send /cancel.'))
         return
-    if flow.state == "qr_password":
+    if flow.state == "country_search":
+        matches = search_countries(text)
+        if not matches:
+            await reply_ui_text(update.effective_message, ui_text(store.get_language(user_id), '没有找到匹配项。请换用中文名、英文名或国际区号搜索；/cancel 可取消。', 'No matches found. Search by country/region name or calling code; /cancel cancels.'))
+            return
+        flow.country_matches = [country.region for country in matches]
+        flow.country_page = 0
+        flow.state = "country_results"
+        pages = max(1, (len(flow.country_matches) + COUNTRY_PAGE_SIZE - 1) // COUNTRY_PAGE_SIZE)
+        await reply_ui_text(
+            update.effective_message,
+            ui_text(store.get_language(user_id), '找到 {0} 个国家/地区（第 1/{1} 页），请选择：', 'Found {0} countries/regions (page 1/{1}); choose one:').format(len(matches), pages),
+            reply_markup=country_results_keyboard(flow.country_matches, 0, store.get_language(user_id)),
+        )
+        return
+    if flow.state in {"country", "country_results"}:
+        await reply_ui_text(update.effective_message, ui_text(store.get_language(user_id), '请点选国家/地区按钮；如需搜索，请点“搜索国家/地区”。/cancel 可取消。', 'Choose a country/region with the buttons, or tap “Search countries/regions”. /cancel cancels.'))
+        return
+    if flow.state == "phone":
+        if not flow.selected_country:
+            flow.state = "country"
+            flow.country_matches = ["US", "CA", "CN", "GB"]
+            language = store.get_language(user_id)
+            await reply_ui_text(update.effective_message, ui_text(language, '请先选择号码所属国家/地区。', 'Choose the country/region for the number first.'), reply_markup=country_start_keyboard(language))
+            return
+        language = store.get_language(user_id)
+        try:
+            phone = normalize_phone_for_country(text, flow.selected_country)
+        except PhoneInputError as exc:
+            await reply_ui_text(
+                update.effective_message,
+                phone_input_error_text(exc, language) + (" 请核对号码或重新选择国家。" if language == "zh" else " Check the number or select a different region."),
+                reply_markup=InlineKeyboardMarkup([[
+                    make_inline_button(ui_text(language, "更换国家/地区", "Change country/region"), callback_data="ctry:change")
+                ]]),
+            )
+            return
+        await delete_user_input(update)
+        wait_seconds, request_count = store.reserve_phone_code_request(user_id, phone)
+        if wait_seconds:
+            await send_ui_message(
+                context.bot,
+                chat_id=user_id,
+                text=ui_text(language, '此号码仍在独立发码冷却中，请约 {0} 秒后再试。为避免 Telegram 限流，不会切换账号或提前重试；你也可以发送 /qr 使用二维码。', 'This number is still under its own code-request cooldown. Wait about {0} seconds before trying again. To avoid Telegram limits, the bot will not switch accounts or retry early; you can use /qr instead.').format(wait_seconds),
+            )
+            return
+        flow.phone = phone
+        flow.resend_attempts = max(0, request_count - 1)
+        client = TelegramClient(StringSession(), API_ID, API_HASH)
+        flow.client = client
+        try:
+            await client.connect()
+            result = await client.send_code_request(phone)
+            if isinstance(result, types.auth.SentCodePaymentRequired):
+                await cleanup_flow(user_id)
+                await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, 'Telegram 要求官方客户端完成额外步骤；Bot 不会处理付费或订阅。请使用官方客户端，或发送 /qr。', 'Telegram requires an extra step in the official client; this bot will not handle payments or subscriptions. Use the official client or send /qr.'))
+                return
+            if isinstance(result, types.auth.SentCodeSuccess):
+                await finish_login(user_id, flow, context.application)
+                return
+            if isinstance(getattr(result, "type", None), types.auth.SentCodeTypeSetUpEmailRequired):
+                guidance = code_delivery_guidance(result.type, language)
+                await cleanup_flow(user_id)
+                await send_ui_message(context.bot, chat_id=user_id, text=guidance + ui_text(language, '完成后请重新发送 /add，或发送 /qr。', ' Complete this in the official client, then send /add again or use /qr.'))
+                return
+            if not getattr(result, "phone_code_hash", None) or not hasattr(result, "type"):
+                raise RuntimeError("Telegram returned an unsupported code-request response")
+            flow.phone_code_hash = result.phone_code_hash
+            flow.current_code_type = result.type
+            flow.next_code_type = result.next_type
+            flow.state = "code"
+            flow.started_at = time.monotonic()
+            delivery = code_delivery_guidance(result.type, language)
+            message = ui_text(language, 'Telegram 为 {0} 返回的验证码投递方式：\n{1}\n\n如果该方式已送达，请在此私聊输入验证码；验证码会在处理后尝试删除，不会保存。', 'Telegram returned this verification-code delivery method for {0}:\n{1}\n\nIf it has arrived, enter the code in this private chat. The code will not be stored, and the bot will try to delete your message after processing.').format(Store.mask_phone(phone), delivery)
+            if result.next_type is not None:
+                delay = max(45, int(result.timeout or 0))
+                flow.resend_ready_at = time.monotonic() + delay
+                store.defer_phone_code_request(user_id, phone, delay)
+                message += ui_text(language, '\n\nTelegram 提供的下一通道：{0}；服务器返回等待 {1} 秒，本 Bot 至少等待 45 秒。若仍未收到，请在等待结束后主动发送 /resend；不会自动重发。', '\n\nTelegram supplied a next method: {0}; its server wait is {1} seconds and this bot waits at least 45 seconds. If the code has not arrived, send /resend yourself after the wait; the bot will not resend automatically.').format(code_type_label(result.next_type, language), int(result.timeout or 0))
+            else:
+                flow.resend_ready_at = 0.0
+                message += ui_text(language, '\n\nTelegram 未提供下一投递通道；本 Bot 不会强制切换或重发。请发送 /qr 使用二维码登录。', '\n\nTelegram did not provide another delivery method; this bot will not force a switch or resend. Use /qr for QR login.')
+            await send_ui_message(context.bot, chat_id=user_id, text=message + "\n/cancel")
+            store.audit(user_id, "phone_login_started", None, "Phone code request initiated")
+        except PhoneNumberInvalidError:
+            await cleanup_flow(user_id)
+            await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, 'Telegram 判定号码无效。请重新发送 /add 并核对国家和号码；该号码冷却仍会生效。', 'Telegram rejected this phone number. Send /add again and check the country and number; its cooldown still applies.'))
+        except FloodWaitError as exc:
+            store.defer_phone_code_request(user_id, phone, exc.seconds)
+            await cleanup_flow(user_id)
+            await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, 'Telegram 要求等待 {0} 秒；已记录此号码的等待时间，不会自动重试或切换账号。等待结束后可发送 /add，或改用 /qr。', 'Telegram requires a {0}-second wait. The wait is saved for this number; the bot will not retry or switch accounts automatically. Afterward, send /add or use /qr.').format(exc.seconds))
+        except Exception as exc:
+            log.warning("Phone login initialization failed (%s)", type(exc).__name__)
+            await cleanup_flow(user_id)
+            await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, '无法发起登录请求。已停止此流程且不会自动重试；请稍后检查配置或网络，或使用 /qr。', 'Could not start the login request. This flow has stopped and will not retry automatically; check configuration or network later, or use /qr.'))
+        return
+    if flow.state in {"code", "password", "qr_password"}:
         removed = await delete_user_input(update)
         await send_secret_handling_note(update, removed)
         secret = text.strip()
         if not secret or secret.startswith("/"):
             await context.bot.send_message(user_id, ui_text(store.get_language(user_id), '输入为空或格式不正确；可发送 /cancel 取消。', 'The input is empty or incorrectly formatted; send /cancel to cancel.'))
             return
-        await submit_2fa_password(update, context, flow, secret)
+        if flow.state == "code":
+            await submit_login_code(update, context, flow, secret)
+        else:
+            await submit_2fa_password(update, context, flow, secret)
         return
     if flow.state == "search":
         flows.pop(user_id, None)
@@ -1200,11 +1560,126 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
 
+async def submit_login_code(update: Update, context: ContextTypes.DEFAULT_TYPE, flow: Flow, code: str) -> None:
+    user_id = owner_id(update)
+    language = store.get_language(user_id)
+    if not flow.phone:
+        await cleanup_flow(user_id)
+        await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, '手机号登录流程已失效，请重新发送 /add；或发送 /qr。', 'Phone login has expired. Send /add to restart, or use /qr.'))
+        return
+    wait_seconds = store.begin_auth_attempt(user_id, "code", account_phone=flow.phone)
+    if wait_seconds:
+        await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, '验证码尝试正在冷却，请约 {0} 秒后再试；不会自动提交。', 'Code entry is under cooldown. Try again in about {0} seconds; the bot will not submit automatically.').format(wait_seconds))
+        return
+    try:
+        if not flow.client or not flow.phone_code_hash:
+            raise RuntimeError("login flow expired")
+        await flow.client.sign_in(phone=flow.phone, code=code, phone_code_hash=flow.phone_code_hash)
+        await finish_login(user_id, flow, context.application)
+    except SessionPasswordNeededError:
+        store.clear_auth_attempts(user_id, "code", flow.phone)
+        flow.state = "password"
+        flow.started_at = time.monotonic()
+        await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, '此账号启用了两步验证。请发送 2FA 密码以继续；它不会保存，处理后请删除聊天中的密码消息。', 'This account has two-step verification enabled. Send the 2FA password to continue; it will not be stored. Delete the password message from the chat after processing.'))
+    except PhoneCodeInvalidError:
+        wait_seconds = store.record_auth_failure(user_id, "code", account_phone=flow.phone)
+        if wait_seconds:
+            await cleanup_flow(user_id)
+            await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, '验证码错误次数已达上限，登录流程已取消；请在 {0} 秒冷却后重新开始。', 'The maximum number of incorrect code attempts was reached, so login was canceled. Restart after the {0}-second cooldown.').format(wait_seconds))
+        else:
+            await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, '验证码不正确。每次尝试至少间隔 5 秒，达到上限后会暂时锁定。', 'The code is incorrect. Wait at least 5 seconds between attempts; reaching the limit causes a temporary lock.'))
+    except PhoneCodeExpiredError:
+        store.clear_auth_attempts(user_id, "code", flow.phone)
+        await cleanup_flow(user_id)
+        await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, '验证码已过期。请发送 /add 重新开始；发码冷却仍会生效。', 'The code expired. Send /add to restart; the code-request cooldown still applies.'))
+    except FloodWaitError as exc:
+        store.defer_auth_attempt(user_id, "code", exc.seconds, account_phone=flow.phone)
+        store.defer_phone_code_request(user_id, flow.phone, exc.seconds)
+        await cleanup_flow(user_id)
+        await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, 'Telegram 要求等待 {0} 秒；已为该号码记录等待时间。此登录已停止，不会切换账号或自动重试。', 'Telegram requires a {0}-second wait, recorded for this number. This login has stopped; the bot will not switch accounts or retry automatically.').format(exc.seconds))
+    except Exception as exc:
+        log.warning("Phone code sign-in failed (%s)", type(exc).__name__)
+        await cleanup_flow(user_id)
+        await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, '登录未完成。此流程已停止；请核对验证码后重新发送 /add。', 'Login was not completed. This flow has stopped; check the code and send /add to restart.'))
+
+
+async def resend_code(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_private(update, context.bot):
+        return
+    user_id = owner_id(update)
+    language = store.get_language(user_id)
+    flow = flows.get(user_id)
+    if flow and flow_is_expired(flow):
+        await cleanup_flow(user_id)
+        await reply_ui_text(update.effective_message, ui_text(language, '登录流程已过期，不能重发旧验证码。请重新发送 /add。', 'The login flow expired, so the old code cannot be resent. Send /add to restart.'))
+        return
+    if not flow or flow.state != "code" or not flow.client or not flow.phone or not flow.phone_code_hash:
+        await reply_ui_text(update.effective_message, ui_text(language, '当前没有可重发的手机号验证码。请发送 /add，或发送 /qr 使用二维码登录。', 'There is no phone code available to resend. Send /add or use /qr.'))
+        return
+    if flow.next_code_type is None:
+        await reply_ui_text(update.effective_message, ui_text(language, 'Telegram 未提供下一投递通道，不能强制重发或切换。请使用 /qr 登录。', 'Telegram did not provide another delivery method; the bot cannot force a resend or switch. Use /qr.'))
+        return
+    if flow.resend_attempts >= 4:
+        await reply_ui_text(update.effective_message, ui_text(language, '已达到最多 4 次显式重发；不会继续请求。请使用 /qr，或稍后重新开始。', 'The maximum of 4 explicit resends has been reached; no more requests will be made. Use /qr or restart later.'))
+        return
+    remaining = flow.resend_ready_at - time.monotonic()
+    if remaining > 0:
+        await reply_ui_text(update.effective_message, ui_text(language, 'Telegram 要求先等待，约 {0} 秒后才能发送 /resend。', 'Telegram requires a wait; send /resend in about {0} seconds.').format(int(remaining) + 1))
+        return
+    wait_seconds, request_count = store.reserve_phone_code_request(user_id, flow.phone)
+    if wait_seconds:
+        flow.resend_ready_at = max(flow.resend_ready_at, time.monotonic() + wait_seconds)
+        await reply_ui_text(update.effective_message, ui_text(language, '此号码仍在独立冷却中，请再等约 {0} 秒。不会切换账号或提前重试。', 'This number is still under its own cooldown; wait about {0} more seconds. The bot will not switch accounts or retry early.').format(wait_seconds))
+        return
+    flow.resend_attempts = max(flow.resend_attempts + 1, request_count - 1)
+    try:
+        result = await flow.client(functions.auth.ResendCodeRequest(flow.phone, flow.phone_code_hash))
+        if isinstance(result, types.auth.SentCodeSuccess):
+            await finish_login(user_id, flow, context.application)
+            return
+        if isinstance(result, types.auth.SentCodePaymentRequired):
+            await cleanup_flow(user_id)
+            await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, 'Telegram 要求官方客户端完成额外步骤；Bot 不会处理付费或订阅。请使用官方客户端或 /qr。', 'Telegram requires an extra step in the official client; this bot will not handle payments or subscriptions. Use the official client or /qr.'))
+            return
+        if isinstance(getattr(result, "type", None), types.auth.SentCodeTypeSetUpEmailRequired):
+            guidance = code_delivery_guidance(result.type, language)
+            await cleanup_flow(user_id)
+            await send_ui_message(context.bot, chat_id=user_id, text=guidance)
+            return
+        if not getattr(result, "phone_code_hash", None) or not hasattr(result, "type"):
+            raise RuntimeError("Telegram returned an unsupported resend result")
+        flow.phone_code_hash = result.phone_code_hash
+        flow.current_code_type = result.type
+        flow.next_code_type = result.next_type
+        flow.started_at = time.monotonic()
+        message = ui_text(language, 'Telegram 返回的当前验证码投递方式：\n{0}\n\n若已收到，请在此私聊输入；不会自动再次重发。', 'Telegram returned this current code-delivery method:\n{0}\n\nIf the code has arrived, enter it in this private chat. No further automatic resend will occur.')
+        message = message.format(code_delivery_guidance(result.type, language))
+        if result.next_type is not None:
+            delay = max(45, int(result.timeout or 0))
+            flow.resend_ready_at = time.monotonic() + delay
+            store.defer_phone_code_request(user_id, flow.phone, delay)
+            message += ui_text(language, '\n\n下一通道：{0}；等待 {1} 秒（Bot 至少等待 45 秒）。收到后如仍未收到验证码，请在等待结束后主动 /resend。', '\n\nNext method: {0}; wait {1} seconds (at least 45 seconds in this bot). If the code is still missing, send /resend yourself after the wait.').format(code_type_label(result.next_type, language), int(result.timeout or 0))
+        else:
+            flow.resend_ready_at = 0.0
+            message += ui_text(language, '\n\nTelegram 未提供下一通道；不会再次重发，请使用 /qr。', '\n\nTelegram did not provide another method; there will be no further resend. Use /qr.')
+        await send_ui_message(context.bot, chat_id=user_id, text=message + "\n/cancel")
+    except FloodWaitError as exc:
+        store.defer_phone_code_request(user_id, flow.phone, exc.seconds)
+        flow.resend_ready_at = time.monotonic() + max(45, int(exc.seconds))
+        await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, 'Telegram 要求等待 {0} 秒；此号码已记录等待时间。流程已暂停，不会自动重试或切换账号。', 'Telegram requires waiting {0} seconds; the wait is saved for this number. The flow is paused; the bot will not retry or switch accounts automatically.').format(exc.seconds))
+    except PhoneCodeExpiredError:
+        await cleanup_flow(user_id)
+        await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, '验证码已过期。请发送 /add 重新开始；号码冷却仍会生效。', 'The code expired. Send /add to restart; the number cooldown still applies.'))
+    except Exception as exc:
+        log.warning("Explicit phone code resend failed (%s)", type(exc).__name__)
+        await cleanup_flow(user_id)
+        await send_ui_message(context.bot, chat_id=user_id, text=ui_text(language, 'Telegram 未能完成重发。为避免重复请求，此登录流程已停止；请稍后使用 /add 或 /qr。', 'Telegram could not complete the resend. To avoid duplicate requests, this login flow has stopped; try /add or /qr later.'))
+
+
 async def submit_2fa_password(update: Update, context: ContextTypes.DEFAULT_TYPE, flow: Flow, password: str) -> None:
     user_id = owner_id(update)
-    # Telethon does not expose the QR target account before authorization completes;
-    # share a conservative owner-scoped QR lock instead of letting new QR tokens bypass it.
-    auth_scope = "qr"
+    # The phone is known for code login; QR still uses a conservative owner-scoped lock.
+    auth_scope = flow.phone or "qr"
     wait_seconds = store.begin_auth_attempt(user_id, "password", account_phone=auth_scope)
     if wait_seconds:
         await context.bot.send_message(user_id, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '2FA 尝试正在冷却，请约 {0} 秒后再试。', '2FA attempts are under cooldown; try again in about {0} seconds.').format(wait_seconds))
@@ -1253,6 +1728,7 @@ async def send_account_picker(update: Update, action: str) -> None:
     titles = {
         "devices": ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '要查看哪个账号的登录设备？', "Which account's login devices do you want to view?"),
         "twofa": ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '要查看哪个账号的 2FA 状态？', "Which account's 2FA status do you want to view?"),
+        "code": ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '要查询哪个已添加账号最近收到的登录验证码？', 'Which added account should I check for a recent login code?'),
     }
     await reply_ui_text(update.effective_message,
         titles[action], reply_markup=build_account_picker(rows, action, lambda row: format_account(row, language))
@@ -1315,6 +1791,66 @@ async def devices(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await show_devices(user_id, account_id, update.effective_message)
 
 
+async def login_code_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_private(update, context.bot):
+        return
+    user_id = owner_id(update)
+    if not context.args:
+        await send_account_picker(update, "code")
+        return
+    try:
+        account_id = int(context.args[0])
+    except ValueError:
+        await reply_ui_text(update.effective_message, ui_text(store.get_language(user_id), '格式：/code 账号ID', 'Format: /code account ID'))
+        return
+    await show_login_code(user_id, account_id, update.effective_message)
+
+
+async def show_login_code(user_id: int, account_id: int, message: Any) -> None:
+    session = store.get_session(user_id, account_id)
+    if not session:
+        await reply_ui_text(message, ui_text(store.get_language(user_id), '没有找到你的这个账号。', 'This account was not found.'))
+        return
+    client = TelegramClient(StringSession(session), API_ID, API_HASH)
+    try:
+        timeout = ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS
+        await asyncio.wait_for(client.connect(), timeout=timeout)
+        if not await asyncio.wait_for(client.is_user_authorized(), timeout=timeout):
+            await reply_ui_text(message, ui_text(store.get_language(user_id), '该账号的已保存会话已失效；请使用官方客户端重新登录并通过 /add 或 /qr 更新会话。', 'The saved session for this account is no longer authorized. Sign in with the official client, then update the session with /add or /qr.'))
+            return
+        recent_messages = await asyncio.wait_for(client.get_messages(777000, limit=20), timeout=timeout)
+        now = datetime.now(timezone.utc)
+        for item in recent_messages or []:
+            if getattr(item, 'out', False) or int(getattr(item, 'sender_id', 0) or 0) != 777000:
+                continue
+            received_at = getattr(item, 'date', None)
+            if not isinstance(received_at, datetime):
+                continue
+            if received_at.tzinfo is None:
+                received_at = received_at.replace(tzinfo=timezone.utc)
+            age = (now - received_at.astimezone(timezone.utc)).total_seconds()
+            if age < -60 or age > LOGIN_CODE_RECENCY_SECONDS:
+                continue
+            code = extract_telegram_login_code(str(getattr(item, 'message', '') or ''))
+            if not code:
+                continue
+            store.audit(user_id, "login_code_checked", account_id, "recent official login code checked")
+            label = notification_account_label(user_id, account_id)
+            await reply_ui_text(message, ui_text(store.get_language(user_id), '🔐 账号 {0} 最近收到的 Telegram 登录验证码：{1}\n仅在你本人发起登录时使用，绝不要转发给任何人。', '🔐 Recent Telegram login code for account {0}: {1}\nUse it only for a login you initiated; never forward it to anyone.').format(label, code), reply_markup=menu_for_user(user_id))
+            return
+        await reply_ui_text(message, ui_text(store.get_language(user_id), '该账号的 Telegram 官方服务对话中，最近 15 分钟没有可识别的登录验证码。Telegram 可能把验证码发到短信、电话或官方应用；机器人无法生成验证码。', 'No recognizable login code was found in this account’s Telegram service chat from the last 15 minutes. Telegram may deliver codes by SMS, phone call, or the official app; the bot cannot generate a code.'), reply_markup=menu_for_user(user_id))
+    except FloodWaitError as exc:
+        await reply_ui_text(message, ui_text(store.get_language(user_id), 'Telegram 要求等待 {0} 秒后再查询。', 'Telegram requires waiting {0} seconds before checking again.').format(exc.seconds))
+    except Exception as exc:
+        log.info("Login-code lookup failed (%s)", type(exc).__name__)
+        await reply_ui_text(message, ui_text(store.get_language(user_id), '无法读取该账号的 Telegram 官方服务对话；请确认会话仍有效。', 'Unable to read this account’s Telegram service chat; check whether the session is still valid.'))
+    finally:
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS)
+        except Exception:
+            pass
+
+
 async def show_devices(user_id: int, account_id: int, message: Any) -> None:
     session = store.get_session(user_id, account_id)
     if not session:
@@ -1322,27 +1858,26 @@ async def show_devices(user_id: int, account_id: int, message: Any) -> None:
         return
     client = TelegramClient(StringSession(session), API_ID, API_HASH)
     try:
-        await client.connect()
-        result = await client(functions.account.GetAuthorizationsRequest())
+        timeout = ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS
+        await asyncio.wait_for(client.connect(), timeout=timeout)
+        result = await asyncio.wait_for(client(functions.account.GetAuthorizationsRequest()), timeout=timeout)
         auths = getattr(result, "authorizations", [])
         lines = []
-        for auth in auths[:20]:
-            device = " ".join(x for x in [getattr(auth, "device_model", ""), getattr(auth, "platform", "")] if x).strip() or ui_text(store.get_language(user_id), '未知设备', 'Unknown device')
-            app = " ".join(x for x in [getattr(auth, "app_name", ""), getattr(auth, "app_version", "")] if x).strip()
-            country = getattr(auth, "country", "") or ""
-            date_active = getattr(auth, "date_active", None)
-            active = date_active.strftime("%Y-%m-%d %H:%M UTC") if date_active else ui_text(store.get_language(user_id), '未知', 'Unknown')
-            current = ui_text(store.get_language(user_id), '（本会话）', '(This session)') if getattr(auth, "current", False) else ""
-            lines.append(ui_text(store.get_language(user_id), '• {0} {1} {2} · 最近活跃 {3} {4}', '• {0} {1} {2} · Last active {3} {4}').format(device, app, country, active, current).strip())
-        store.audit(user_id, "devices_viewed", account_id, "authorization list")
         language = store.get_language(user_id)
+        for auth in auths:
+            current = ui_text(store.get_language(user_id), '（本会话）', '(This session)') if getattr(auth, "current", False) else ""
+            lines.append("• " + authorization_device_label(auth, language) + (" " + current if current else ""))
+        store.audit(user_id, "devices_viewed", account_id, "authorization list")
         await reply_ui_text(message, ui_text(language, '💻 Telegram 登录设备', '💻 Telegram login devices') + "\n" + ("\n".join(lines) if lines else ui_text(language, '未返回设备信息。', 'No device information was returned.')) +
             "\n\n" + ui_text(language, '此版本仅查看设备；撤销陌生会话请在 Telegram 官方设置中操作。', 'This version only displays devices; revoke unfamiliar sessions in Telegram settings.'), reply_markup=menu_for_user(user_id))
     except Exception as exc:
         log.warning("Device listing failed (%s)", type(exc).__name__)
         await reply_ui_text(message, ui_text(store.get_language(user_id), '无法读取设备列表；请检查会话是否仍有效。', 'Unable to read the device list; please check whether the session is still valid.'))
     finally:
-        await client.disconnect()
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS)
+        except Exception:
+            pass
 
 
 async def twofa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1367,8 +1902,9 @@ async def show_twofa(user_id: int, account_id: int, message: Any) -> None:
         return
     client = TelegramClient(StringSession(session), API_ID, API_HASH)
     try:
-        await client.connect()
-        result = await client(functions.account.GetPasswordRequest())
+        timeout = ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS
+        await asyncio.wait_for(client.connect(), timeout=timeout)
+        result = await asyncio.wait_for(client(functions.account.GetPasswordRequest()), timeout=timeout)
         enabled = bool(getattr(result, "has_password", False))
         language = store.get_language(user_id)
         status = ui_text(language, '已开启', 'Enabled') if enabled else ui_text(language, '未开启', 'Not enabled')
@@ -1382,7 +1918,217 @@ async def show_twofa(user_id: int, account_id: int, message: Any) -> None:
         log.warning("2FA status check failed (%s)", type(exc).__name__)
         await reply_ui_text(message, ui_text(store.get_language(user_id), '无法读取 2FA 状态；请检查会话是否有效。', 'Unable to read 2FA status; please check whether the session is valid.'))
     finally:
-        await client.disconnect()
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS)
+        except Exception:
+            pass
+
+
+def format_utc_timestamp(value: Any, language: str) -> str:
+    if not isinstance(value, datetime):
+        return ui_text(language, "Telegram 未提供", "Not provided by Telegram")
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def classify_health_exception(exc: Exception) -> str:
+    name = type(exc).__name__
+    if name in {"AuthKeyUnregisteredError", "SessionRevokedError", "AuthKeyDuplicatedError"}:
+        return "session_invalid"
+    if name in {"UserDeactivatedBanError", "PhoneNumberBannedError"}:
+        return "banned"
+    if name == "UserDeactivatedError":
+        return "deactivated"
+    if name == "UserRestrictedError":
+        return "restricted"
+    return "unknown"
+
+
+async def inspect_account_health(
+    user_id: int, account: dict[str, Any], *, include_authorizations: bool = False
+) -> dict[str, Any]:
+    """Read verifiable account/session signals only; never infer a risk score or online status."""
+    account_id = int(account["id"])
+    result: dict[str, Any] = {
+        "status": "unknown",
+        "twofa": None,
+        "display_name": None,
+        "restriction": "unknown",
+        "device_count": None,
+    }
+    try:
+        session = store.get_session(user_id, account_id)
+    except Exception as exc:
+        log.info("Saved session could not be read for status check (%s)", type(exc).__name__)
+        return result
+    if not session:
+        return result
+
+    client: Any = None
+    owns_client = True
+    watched = monitors.get((user_id, account_id))
+    if watched:
+        try:
+            if watched[0].is_connected():
+                client = watched[0]
+                owns_client = False
+        except Exception:
+            pass
+    if client is None:
+        try:
+            client = TelegramClient(StringSession(session), API_ID, API_HASH)
+        except Exception as exc:
+            log.info("Status-check client could not be created (%s)", type(exc).__name__)
+            return result
+
+    timeout = ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS
+    try:
+        if owns_client:
+            await asyncio.wait_for(client.connect(), timeout=timeout)
+        authorized = await asyncio.wait_for(client.is_user_authorized(), timeout=timeout)
+        if not authorized:
+            result["status"] = "session_invalid"
+            return result
+
+        me = await asyncio.wait_for(client.get_me(), timeout=timeout)
+        if me is None:
+            return result
+        first_name = str(getattr(me, "first_name", "") or "").replace("\n", " ").strip()
+        last_name = str(getattr(me, "last_name", "") or "").replace("\n", " ").strip()
+        result["display_name"] = " ".join(part for part in (first_name, last_name) if part) or None
+
+        restricted = getattr(me, "restricted", None)
+        reasons = getattr(me, "restriction_reason", None)
+        if restricted is True or reasons:
+            result["status"] = "restricted"
+            result["restriction"] = "reported"
+        else:
+            result["status"] = "session_valid"
+            if restricted is False:
+                result["restriction"] = "not_reported"
+
+        try:
+            password = await asyncio.wait_for(
+                client(functions.account.GetPasswordRequest()), timeout=timeout
+            )
+            result["twofa"] = bool(getattr(password, "has_password", False))
+        except Exception as exc:
+            classified = classify_health_exception(exc)
+            if classified in {"session_invalid", "deactivated", "banned", "restricted"}:
+                result["status"] = classified
+
+        if include_authorizations:
+            try:
+                authorizations = await asyncio.wait_for(
+                    client(functions.account.GetAuthorizationsRequest()), timeout=timeout
+                )
+                result["device_count"] = len(getattr(authorizations, "authorizations", []) or [])
+            except Exception as exc:
+                classified = classify_health_exception(exc)
+                if classified in {"session_invalid", "deactivated", "banned", "restricted"}:
+                    result["status"] = classified
+        return result
+    except Exception as exc:
+        result["status"] = classify_health_exception(exc)
+        log.info("Account health check could not complete (%s)", type(exc).__name__)
+        return result
+    finally:
+        if owns_client and client is not None:
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=timeout)
+            except Exception:
+                pass
+
+
+def health_status_text(status: str, language: str) -> str:
+    return {
+        "session_valid": ui_text(language, "保存的会话有效", "Saved session is authorized"),
+        "session_invalid": ui_text(language, "需要重新授权", "Reauthorization needed"),
+        "restricted": ui_text(language, "Telegram 返回限制信号", "Telegram returned a restriction signal"),
+        "deactivated": ui_text(language, "Telegram 返回账号停用信号", "Telegram reported account deactivation"),
+        "banned": ui_text(language, "Telegram 返回封禁信号", "Telegram reported a ban"),
+    }.get(status, ui_text(language, "未知 / 暂时无法读取", "Unknown / temporarily unavailable"))
+
+
+async def account_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_private(update, context.bot):
+        return
+    user_id = owner_id(update)
+    language = store.get_language(user_id)
+    accounts = store.list_accounts(user_id)
+    if not accounts:
+        await reply_ui_text(
+            update.effective_message,
+            ui_text(language, "目前没有已添加的账号。", "You have no added accounts yet."),
+            reply_markup=menu_for_user(user_id),
+        )
+        return
+
+    await reply_ui_text(
+        update.effective_message,
+        ui_text(language, "正在只读检查已添加账号的会话与安全状态…", "Checking saved sessions and security status (read-only)…"),
+    )
+    semaphore = asyncio.Semaphore(ACCOUNT_HEALTH_CHECK_CONCURRENCY)
+
+    async def inspect_one(account: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        async with semaphore:
+            try:
+                health = await inspect_account_health(user_id, account, include_authorizations=True)
+            except Exception as exc:
+                log.info("Status overview item unavailable (%s)", type(exc).__name__)
+                health = {"status": "unknown", "twofa": None, "display_name": None, "restriction": "unknown", "device_count": None}
+            return account, health
+
+    results = await asyncio.gather(*(inspect_one(account) for account in accounts))
+    store.audit(user_id, "account_status_viewed", None, "read-only status overview")
+    blocks: list[str] = []
+    for account, status in results:
+        name = status.get("display_name") or account.get("label") or ui_text(language, "未命名", "Unnamed")
+        added_at = account.get("created_at")
+        try:
+            added = datetime.fromtimestamp(float(added_at), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        except (TypeError, ValueError, OSError):
+            added = ui_text(language, "未知", "Unknown")
+        twofa = (
+            ui_text(language, "已开启", "Enabled") if status.get("twofa") is True else
+            ui_text(language, "未开启", "Not enabled") if status.get("twofa") is False else
+            ui_text(language, "未知", "Unknown")
+        )
+        restriction = {
+            "reported": ui_text(language, "Telegram 已返回限制标志", "Telegram returned a restriction flag"),
+            "not_reported": ui_text(language, "未返回账号级限制标志", "No account-level restriction flag returned"),
+        }.get(status.get("restriction"), ui_text(language, "未知 / 未提供", "Unknown / not provided"))
+        device_count = status.get("device_count")
+        devices = str(device_count) if device_count is not None else ui_text(language, "未知", "Unknown")
+        blocks.append(
+            ui_text(
+                language,
+                "👤 #{id} {name}\n手机号：{phone}\n添加时间：{added}\n会话：{session}\n2FA：{twofa}\n授权设备数：{devices}\n限制状态：{restriction}",
+                "👤 #{id} {name}\nPhone: {phone}\nAdded: {added}\nSession: {session}\n2FA: {twofa}\nAuthorizations: {devices}\nRestriction: {restriction}",
+            ).format(
+                id=account["id"], name=name, phone=account["phone"], added=added,
+                session=health_status_text(status.get("status", "unknown"), language),
+                twofa=twofa, devices=devices, restriction=restriction,
+            )
+        )
+
+    intro = ui_text(language, "📋 账号状态总览（添加时间不是 Telegram 注册日期）", "📋 Account status (Added time is not Telegram's registration date)")
+    note = ui_text(
+        language,
+        "\n\n说明：会话有效只表示此保存会话当前可访问，不代表手机在线或账号没有私聊/加群限制。只有 Telegram 明确返回的限制标志才会显示；未返回的数据标为未知。设备详情与登录时间/IP/地区请用 /devices 查看。",
+        "\n\nNote: an authorized saved session does not mean the phone is online or that private messaging/group joining is unrestricted. Only restriction signals explicitly returned by Telegram are shown; unavailable data is marked unknown. Use /devices for authorization details, login/active time, IP, and region.",
+    )
+    parts: list[str] = []
+    current = intro
+    for block in blocks:
+        if len(current) + len(block) + len(note) + 2 > 3500 and current != intro:
+            parts.append(current)
+            current = intro
+        current += "\n\n" + block
+    parts.append(current + note)
+    for part in parts:
+        await reply_ui_text(update.effective_message, part, reply_markup=menu_for_user(user_id))
 
 
 async def search_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1417,6 +2163,8 @@ async def account_picker_callback(update: Update, context: ContextTypes.DEFAULT_
         await show_devices(user_id, account_id, message)
     elif action == "twofa":
         await show_twofa(user_id, account_id, message)
+    elif action == "code":
+        await show_login_code(user_id, account_id, message)
 
 
 async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1449,9 +2197,9 @@ async def settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rows = store.list_accounts(owner_id(update))
     health = ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '暂无账号', 'No accounts yet')
     if rows:
-        health = ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '你有 {0} 个已添加账号。当前版本不生成综合健康分；可用 /devices 和 /2fa 查看具体状态。', 'You have {0} added accounts. This version does not generate an overall health score; use /devices and /2fa to view specific statuses.').format(len(rows))
+        health = ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '你有 {0} 个已添加账号。不会生成综合健康分；可用 /status 查看可验证状态，/devices 查看授权详情。', 'You have {0} added accounts. No overall health score is generated; use /status for verifiable signals and /devices for authorization details.').format(len(rows))
     await reply_ui_text(update.effective_message,
-        ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '🔔 安全通知：{0}\n{1}\n\n设置命令：/notify_on 或 /notify_off。开启后，机器人会在可用时提示 Telegram 官方服务账号发送了安全通知；不会转发通知原文或验证码。', "🔔 Safety alerts: {0}\n{1}\n\nSettings commands: /notify_on or /notify_off. When enabled, the bot will notify you when Telegram's official service account sends a security alert, when available; it will not forward the alert text or verification codes.").format(state, health),
+        ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '🔔 安全通知：{0}\n{1}\n\n设置命令：/notify_on 或 /notify_off。开启后会监测新设备登录，并在 Telegram 官方服务对话 777000 收到可识别的登录码时私聊发送；不会转发其他通知正文。/code 可手动查询最近 15 分钟的官方登录码。', "🔔 Safety alerts: {0}\n{1}\n\nUse /notify_on or /notify_off. When enabled, the bot watches for new device logins and privately sends recognizable login codes received from Telegram service chat 777000; other service-message text is not forwarded. Use /code to check for a recent official login code from the last 15 minutes." ).format(state, health),
         reply_markup=menu_for_user(owner_id(update)),
     )
 
@@ -1752,7 +2500,7 @@ async def notify_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         session = store.get_session(user, row["id"])
         if session:
             start_monitor(user, row["id"], session, context.application)
-    await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '安全通知已开启。机器人仅发送提醒，不会转发 Telegram 消息内容。', 'Safety alerts are now on. The bot only sends alerts and will not forward Telegram message content.'), reply_markup=menu_for_user(owner_id(update)))
+    await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '安全通知已开启。新设备登录会逐次提醒；Telegram 官方服务对话 777000 发来的可识别登录验证码会私聊发送，其他消息正文不会转发。机器人不能生成验证码，也不能侦测另一台设备单独退出登录。', 'Safety alerts are on. You will be notified of detected new device logins, and recognizable login codes from Telegram service chat 777000 will be sent privately; other message text is not forwarded. The bot cannot generate codes or detect when another device alone is logged out.'), reply_markup=menu_for_user(owner_id(update)))
 
 
 async def notify_off(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1762,7 +2510,7 @@ async def notify_off(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     store.set_alerts(user, False)
     for row in store.list_accounts(user):
         await stop_monitor_if_unused(user, row["id"])
-    await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '安全通知已关闭。', 'Safety alerts are now off.'), reply_markup=menu_for_user(owner_id(update)))
+    await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '全局安全通知已关闭；单独启用的账号级通知可能仍会发送。', 'Global safety alerts are now off; account-level notifications enabled separately may still be sent.'), reply_markup=menu_for_user(owner_id(update)))
 
 
 async def stop_monitor_if_unused(user_id: int, account_id: int) -> None:
@@ -1808,25 +2556,102 @@ async def send_owner_notification(application: Application | None, user_id: int,
         return False
 
 
+def extract_telegram_login_code(text: str) -> str | None:
+    """Extract only codes labeled as Telegram login codes; never retain the source text."""
+    if not text:
+        return None
+    patterns = (
+        r"(?i)\b(?:telegram\s+)?login\s+code\s*[:：]?\s*([0-9]{5,8})\b",
+        r"(?i)\bcode\s+to\s+(?:log|sign)\s+in(?:\s+to\s+telegram)?\s*[:：]?\s*([0-9]{5,8})\b",
+        r"(?i)\btelegram\s+code\s*[:：]?\s*([0-9]{5,8})\b",
+        r"(?:登录|登陆|登入)(?:验证码|代码|码)?\s*(?:是|为|[:：])\s*([0-9]{5,8})\b",
+        r"(?:验证码|登录码|登陆码)\s*(?:是|为|[:：])\s*([0-9]{5,8})\b",
+        r"(?i)\bкод\s+для\s+входа(?:\s+в\s+telegram)?\s*[:：]?\s*([0-9]{5,8})\b",
+        r"(?i)\bкод\s+telegram\s*[:：]?\s*([0-9]{5,8})\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            return match.group(1)
+    return None
+
+
+async def handle_login_code_notification(
+    event: Any, user_id: int, account_id: int, application: Application | None
+) -> bool:
+    message = getattr(event, "message", None)
+    if not message or getattr(message, "out", False):
+        return False
+    sender_id = getattr(event, "sender_id", None)
+    if sender_id is None:
+        sender_id = getattr(message, "sender_id", None)
+    try:
+        if int(sender_id) != 777000:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if not store.get_account(user_id, account_id):
+        return False
+    config = store.get_auto_reply_settings(user_id, account_id)
+    if not (store.alerts_enabled(user_id) or (config and config.get("notify_login_code"))):
+        return False
+    code = extract_telegram_login_code(str(getattr(message, "message", "") or ""))
+    if not code:
+        return False
+    try:
+        message_id = int(getattr(message, "id", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if message_id <= 0:
+        return False
+    key = (user_id, account_id, message_id)
+    if key in login_code_notifications:
+        return False
+    label = notification_account_label(user_id, account_id)
+    language = store.get_language(user_id)
+    sent = await send_owner_notification(
+        application,
+        user_id,
+        ui_text(
+            language,
+            '🔐 账号 {0} 收到 Telegram 官方登录验证码：{1}\n仅在你本人发起登录时使用，绝不要转发给任何人。',
+            '🔐 Telegram login code for account {0}: {1}\nUse it only for a login you initiated; never forward it to anyone.',
+        ).format(label, code),
+    )
+    if sent:
+        login_code_notifications.add(key)
+        if len(login_code_notifications) > 5000:
+            login_code_notifications.clear()
+            login_code_notifications.add(key)
+        store.audit(user_id, "login_code_forwarded", account_id, "official login code privately forwarded")
+    return sent
+
+
 def authorization_device_label(authorization: Any, language: str = "zh") -> str:
-    device = str(getattr(authorization, "device_model", "") or "").strip()[:80]
-    app_name = str(getattr(authorization, "app_name", "") or "").strip()[:80]
-    app_version = str(getattr(authorization, "app_version", "") or "").strip()[:40]
-    platform = str(getattr(authorization, "platform", "") or "").strip()[:60]
-    system_version = str(getattr(authorization, "system_version", "") or "").strip()[:60]
-    region = str(getattr(authorization, "region", "") or "").strip()[:80]
-    country = str(getattr(authorization, "country", "") or "").strip()[:80]
+    clean = lambda field, limit: " ".join(str(getattr(authorization, field, "") or "").split())[:limit]
+    device = clean("device_model", 80)
+    app_name = clean("app_name", 80)
+    app_version = clean("app_version", 40)
+    platform = clean("platform", 60)
+    system_version = clean("system_version", 60)
+    region = clean("region", 80)
+    country = clean("country", 80)
+    ip = clean("ip", 80)
+    created = format_utc_timestamp(getattr(authorization, "date_created", None), language)
+    active = format_utc_timestamp(getattr(authorization, "date_active", None), language)
     app = " ".join(part for part in (app_name, app_version) if part)
     platform_label = " ".join(part for part in (platform, system_version) if part)
     location = ", ".join(part for part in (region, country) if part)
     if language == "en":
         return (
             f"Device: {device or 'Unknown device'}; App: {app or 'not provided'}; "
-            f"Platform: {platform_label or 'not provided'}; Region: {location or 'not provided by Telegram'}"
+            f"Platform: {platform_label or 'not provided'}; Logged in: {created}; Last active: {active}; "
+            f"IP: {ip or 'not provided by Telegram'}; Region: {location or 'not provided by Telegram'}"
         )
     return (
         f"设备：{device or '未知设备'}；应用：{app or '未提供'}；"
-        f"平台：{platform_label or '未提供'}；地区：{location or 'Telegram 未提供'}"
+        f"平台：{platform_label or '未提供'}；登录时间：{created}；最近活跃：{active}；"
+        f"IP：{ip or 'Telegram 未提供'}；地区：{location or 'Telegram 未提供'}"
     )
 
 
@@ -1834,12 +2659,15 @@ async def check_new_device_authorizations(
     client: TelegramClient, user_id: int, account_id: int, application: Application
 ) -> bool:
     config = store.get_auto_reply_settings(user_id, account_id)
-    if not config or not config.get("notify_new_device"):
+    if not config or not (config.get("notify_new_device") or store.alerts_enabled(user_id)):
         return False
     if not store.get_account(user_id, account_id):
         return False
     try:
-        result = await client(functions.account.GetAuthorizationsRequest())
+        result = await asyncio.wait_for(
+            client(functions.account.GetAuthorizationsRequest()),
+            timeout=ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS,
+        )
         authorizations = list(getattr(result, "authorizations", []) or [])
         new_ids = store.update_authorization_snapshot(
             user_id,
@@ -1857,31 +2685,31 @@ async def check_new_device_authorizations(
             if authorization_id in new_ids:
                 new_authorizations.append(item)
         language = store.get_language(user_id)
-        device_names = "\n".join(
-            authorization_device_label(item, language) for item in new_authorizations[:5]
-        ) or ("未知设备" if language != "en" else "Unknown device")
-        label = f"#{account_id} ({notification_account_label(user_id, account_id)})"
-        text = ui_text(
-            language,
-            '🔔 账号 {0} 有新设备登录：{1}。如非本人操作，请在 Telegram 官方设置中检查登录设备。',
-            '🔔 Account {0} has a new login: {1}. If this was not you, review active sessions in Telegram settings.',
-        ).format(label, device_names)
-        sent = await send_owner_notification(application, user_id, text)
-        if not sent:
-            # Restore the previous set without the newly seen IDs so a later event/poll can retry.
-            previous_ids = []
-            for item in authorizations:
-                try:
-                    authorization_id = int(getattr(item, "hash", 0) or 0)
-                except (TypeError, ValueError):
-                    continue
-                if authorization_id not in new_ids:
-                    previous_ids.append(authorization_id)
-            store.update_authorization_snapshot(user_id, account_id, previous_ids)
-            return False
+        delivered_ids: set[int] = set()
+        for item in new_authorizations:
+            authorization_id = int(getattr(item, "hash", 0) or 0)
+            label = f"#{account_id} ({notification_account_label(user_id, account_id)})"
+            text = ui_text(
+                language,
+                '🔔 账号 {0} 检测到新授权：{1}。如非本人操作，请在 Telegram 官方设置中检查登录设备。',
+                '🔔 Account {0}: new authorization detected. {1}. If this was not you, review active sessions in Telegram settings.',
+            ).format(label, authorization_device_label(item, language))
+            if not await send_owner_notification(application, user_id, text):
+                # Keep prior and already-notified IDs; remove only undelivered IDs so polling retries them.
+                keep_ids = []
+                for authorization in authorizations:
+                    try:
+                        current_id = int(getattr(authorization, "hash", 0) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if current_id not in new_ids or current_id in delivered_ids:
+                        keep_ids.append(current_id)
+                store.update_authorization_snapshot(user_id, account_id, keep_ids)
+                return False
+            delivered_ids.add(authorization_id)
         recent_device_alerts[(user_id, account_id)] = time.monotonic()
         store.audit(user_id, "new_device_alert_sent", account_id, "new authorization detected")
-        return sent
+        return True
     except FloodWaitError as exc:
         log.info("Authorization check deferred by Telegram FloodWait (%s seconds)", getattr(exc, "seconds", "unknown"))
     except Exception as exc:
@@ -2119,7 +2947,7 @@ async def watch_account(user_id: int, account_id: int, session: str, application
             monitors[key] = (client, asyncio.current_task())  # type: ignore[arg-type]
 
         config = store.get_auto_reply_settings(user_id, account_id)
-        if config and config.get("notify_new_device"):
+        if config and (config.get("notify_new_device") or store.alerts_enabled(user_id)):
             async def on_authorization_update(update: Any) -> None:
                 await handle_new_authorization_update(client, user_id, account_id, application, update)
 
@@ -2131,16 +2959,17 @@ async def watch_account(user_id: int, account_id: int, session: str, application
             )
 
         async def on_service_message(event: Any) -> None:
+            code_sent = await handle_login_code_notification(event, user_id, account_id, application)
             detailed_device_alert = await check_new_device_authorizations(client, user_id, account_id, application)
             if store.alerts_enabled(user_id) and store.get_account(user_id, account_id):
                 recent = recent_device_alerts.get((user_id, account_id), 0.0)
-                if detailed_device_alert or time.monotonic() - recent < 300:
+                if code_sent or detailed_device_alert or time.monotonic() - recent < 300:
                     return
                 try:
                     await send_ui_message(
                         application.bot,
                         chat_id=user_id,
-                        text=ui_text(store.get_language(user_id), '🔔 账号 {0} 收到一条 Telegram 官方安全通知。为保护隐私，通知正文和验证码不会转发。', '🔔 Account {0} received an official Telegram security alert. To protect your privacy, the notification text and login code will not be forwarded.').format(account_id),
+                        text=ui_text(store.get_language(user_id), '🔔 账号 {0} 收到一条 Telegram 官方安全通知；为保护隐私，其他通知正文不会转发。', '🔔 Account {0} received an official Telegram security alert. Other message text is not forwarded to protect privacy.').format(notification_account_label(user_id, account_id)),
                     )
                     store.audit(user_id, "security_alert_sent", account_id, "service notification received")
                 except Exception:
@@ -2165,7 +2994,10 @@ async def watch_account(user_id: int, account_id: int, session: str, application
             except asyncio.CancelledError:
                 pass
         try:
-            await client.disconnect()
+            await asyncio.wait_for(
+                client.disconnect(),
+                timeout=ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS,
+            )
         except Exception:
             pass
         if monitors.get(key, (None, None))[1] is asyncio.current_task():
@@ -2191,6 +3023,7 @@ async def audit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "login_code_checked": ("查询登录验证码", "Checked login code"),
         "devices_viewed": ("查看登录设备", "Viewed login devices"),
         "twofa_status_checked": ("查看两步验证状态", "Checked two-step verification"),
+        "login_code_forwarded": ("私聊转发登录验证码", "Privately forwarded a login code"),
         "account_search": ("搜索账号", "Searched accounts"),
         "auto_reply_manual_all_on": ("开启全部账号手动自动模式", "Enabled manual auto mode for all accounts"),
         "auto_reply_enabled": ("开启自动回复", "Enabled auto-reply"),
@@ -2283,23 +3116,25 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     if store.get_language(owner_id(update)) == "en":
         text = (
-            "Commands\n/accounts — my accounts\n/qr — add your own Telegram account by QR login\n"
+            "Commands\n/accounts — my accounts\n/add — add your own account with a phone verification code (where Telegram allows)\n"
+            "/resend — manually request the next code-delivery method after Telegram's wait\n/code — check a recent official Telegram login code for an added account\n/qr — add your own Telegram account by QR login\n"
             "If it expires, tap Refresh QR code below the image; no need to restart consent.\n"
             "/groups, /group_create, /move — manage account groups\n/rename — rename an account\n"
-            "/devices — login devices\n/2fa — 2FA status\n/search — find an account\n/trash, /delete, /restore — manage deleted accounts\n"
+            "/devices — Telegram authorization details\n/status — account/session status, 2FA and restriction signals\n/2fa — 2FA status\n/search — find an account\n/trash, /delete, /restore — manage deleted accounts\n"
             "/autoreply — simple per-account auto-reply settings\n/language — switch Chinese/English\n"
-            "/notify_on, /notify_off — security alerts\n/audit — activity\n/cancel — cancel the current step\n\n"
+            "/notify_on, /notify_off — security alerts, new-device alerts, and official login-code forwarding\n/audit — activity\n/cancel — cancel the current step\n\n"
             "Before first use, complete a one-time human check and join the official channel."
             " Auto-reply is off by default, works only in private chats, and never stores incoming message text."
         )
     else:
         text = (
-            "命令说明\n/accounts — 我的账号\n/qr — 扫描二维码添加本人账号\n"
+            "命令说明\n/accounts — 我的账号\n/add — 在 Telegram 允许时用手机号验证码添加本人账号\n"
+            "/resend — 按 Telegram 等待时间手动请求下一投递通道\n/code — 查询已添加账号最近收到的官方登录验证码\n/qr — 扫描二维码添加本人账号\n"
             "二维码过期时，点击图片下方“刷新二维码”即可继续，无需重新确认。\n"
             "/groups、/group_create、/move — 管理账号分组\n/rename — 修改账号备注\n"
-            "/devices — 登录设备\n/2fa — 2FA 状态\n/search — 搜索账号\n/trash、/delete、/restore — 管理已删除账号\n"
+            "/devices — Telegram 授权设备详情\n/status — 账号会话、2FA 和限制信号总览\n/2fa — 2FA 状态\n/search — 搜索账号\n/trash、/delete、/restore — 管理已删除账号\n"
             "/autoreply — 简单的逐账号自动回复设置\n/language — 切换中文/English\n"
-            "/notify_on、/notify_off — 安全通知\n/audit — 操作记录\n/cancel — 取消当前步骤\n\n"
+            "/notify_on、/notify_off — 安全通知、新设备提醒和官方登录验证码转发\n/audit — 操作记录\n/cancel — 取消当前步骤\n\n"
             "首次使用需完成一次人机验证并加入官方频道。自动回复默认关闭，只处理私聊，不保存收到的消息正文。"
         )
     await reply_ui_text(update.effective_message, text, reply_markup=menu_for_user(owner_id(update)))
@@ -2310,12 +3145,98 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await reply_ui_text(update.effective_message, ui_text(update.effective_user and store.get_language(update.effective_user.id) or "zh", '未知命令，请发送 /help。', 'Unknown command. Please send /help.'), reply_markup=menu_for_user(owner_id(update)))
 
 
+HEALTH_ALERT_STATES = {"session_invalid", "restricted", "deactivated", "banned"}
+
+
+def health_alerts_enabled(user_id: int, account_id: int) -> bool:
+    config = store.get_auto_reply_settings(user_id, account_id)
+    return bool(store.alerts_enabled(user_id) or (config and config.get("notify_new_device")))
+
+
+async def check_account_health_transition(
+    application: Application, user_id: int, account: dict[str, Any], semaphore: asyncio.Semaphore
+) -> None:
+    async with semaphore:
+        result = await inspect_account_health(user_id, account)
+    status = result.get("status", "unknown")
+    if status not in HEALTH_ALERT_STATES | {"session_valid"}:
+        return
+
+    account_id = int(account["id"])
+    saved = store.get_account_health_status(user_id, account_id)
+    previous = saved.get("status") if saved else None
+    changed = previous != status
+    if changed and health_alerts_enabled(user_id, account_id) and (
+        status in HEALTH_ALERT_STATES or previous in HEALTH_ALERT_STATES
+    ):
+        language = store.get_language(user_id)
+        label = f"#{account_id} ({notification_account_label(user_id, account_id)})"
+        if status == "session_valid":
+            text = ui_text(
+                language,
+                "✅ 账号 {0} 的保存会话已恢复可用。此状态不代表手机当前在线。",
+                "✅ Account {0}'s saved session is authorized again. This does not mean the phone is currently online.",
+            ).format(label)
+        elif status == "session_invalid":
+            text = ui_text(
+                language,
+                "⚠️ 账号 {0} 的保存会话已失效或需要重新授权；请检查 Telegram 官方客户端。",
+                "⚠️ Account {0}'s saved session is no longer authorized or needs reauthorization; check the official Telegram app.",
+            ).format(label)
+        elif status == "restricted":
+            text = ui_text(
+                language,
+                "⚠️ Telegram 对账号 {0} 返回了明确的限制信号。此信号本身不能说明哪些功能受限，请在官方客户端核实。",
+                "⚠️ Telegram returned an explicit restriction signal for account {0}. This alone does not show which features are limited; verify in the official app.",
+            ).format(label)
+        elif status == "banned":
+            text = ui_text(
+                language,
+                "⚠️ Telegram 返回账号或号码被封禁的信号（{0}）。请在官方客户端核实。",
+                "⚠️ Telegram returned an account or phone-number ban signal for {0}. Verify in the official app.",
+            ).format(label)
+        else:
+            text = ui_text(
+                language,
+                "⚠️ Telegram 返回账号 {0} 已停用的信号。请在官方客户端核实。",
+                "⚠️ Telegram reported account {0} as deactivated. Verify in the official app.",
+            ).format(label)
+        if not await send_owner_notification(application, user_id, text):
+            return
+        store.audit(user_id, "account_health_alert_sent", account_id, f"status transition: {previous or 'initial'} -> {status}")
+
+    store.update_account_health_status(user_id, account_id, status)
+
+
+async def run_daily_account_health_checks(application: Application) -> None:
+    semaphore = asyncio.Semaphore(ACCOUNT_HEALTH_CHECK_CONCURRENCY)
+    checks = [
+        check_account_health_transition(application, user_id, account, semaphore)
+        for user_id in store.active_owner_ids()
+        for account in store.list_accounts(user_id)
+    ]
+    results = await asyncio.gather(*checks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, Exception):
+            log.warning("Scheduled account health check failed (%s)", type(result).__name__)
+
+
+async def daily_account_health_monitor(application: Application) -> None:
+    while True:
+        try:
+            await run_daily_account_health_checks(application)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Daily account health monitor failed (%s)", type(exc).__name__)
+        await asyncio.sleep(ACCOUNT_HEALTH_CHECK_INTERVAL_SECONDS)
+
+
 async def on_startup(application: Application) -> None:
+    global account_health_task
     await verify_custom_emoji_support(application)
     # Restore only the per-account watchers needed for security alerts, auto replies, or account alerts.
     for user_id in store.active_owner_ids():
-        if not is_allowed_user_id(user_id, ALLOWED_TELEGRAM_USER_IDS):
-            continue
         auto_ids = set(store.active_auto_reply_account_ids(user_id))
         for row in store.list_accounts(user_id):
             account_id = row["id"]
@@ -2325,15 +3246,30 @@ async def on_startup(application: Application) -> None:
             session = store.get_session(user_id, account_id)
             if session:
                 start_monitor(user_id, account_id, session, application)
+    if account_health_task is None or account_health_task.done():
+        account_health_task = asyncio.create_task(daily_account_health_monitor(application))
 
 
 async def on_shutdown(application: Application) -> None:
-    for client, task in list(monitors.values()):
-        if task and not task.done():
+    global account_health_task
+    if account_health_task and not account_health_task.done():
+        account_health_task.cancel()
+        try:
+            await account_health_task
+        except asyncio.CancelledError:
+            pass
+    account_health_task = None
+    monitor_items = list(monitors.values())
+    monitor_tasks = [task for _client, task in monitor_items if task]
+    for task in monitor_tasks:
+        if not task.done():
             task.cancel()
+    if monitor_tasks:
+        await asyncio.gather(*monitor_tasks, return_exceptions=True)
+    for client, _task in monitor_items:
         if client:
             try:
-                await client.disconnect()
+                await asyncio.wait_for(client.disconnect(), timeout=ACCOUNT_HEALTH_CHECK_RPC_TIMEOUT_SECONDS)
             except Exception:
                 pass
     monitors.clear()
@@ -2344,6 +3280,7 @@ async def on_shutdown(application: Application) -> None:
     auto_sending_peers.clear()
     private_message_notifications.clear()
     recent_device_alerts.clear()
+    login_code_notifications.clear()
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2352,15 +3289,22 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 def register_handlers(app: Application) -> None:
+    # This first-priority guard covers commands, plain text, callbacks, and
+    # channel posts alike; non-private chats are ignored without any response.
+    app.add_handler(TypeHandler(Update, ignore_non_private_chat), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("language", language_command))
     app.add_handler(CommandHandler("accounts", accounts))
+    app.add_handler(CommandHandler("add", add_start))
     app.add_handler(CommandHandler("qr", qr_start))
     app.add_handler(CommandHandler("consent", consent_login))
+    app.add_handler(CommandHandler("resend", resend_code))
+    app.add_handler(CommandHandler("code", login_code_command))
     app.add_handler(CommandHandler("groups", groups))
     app.add_handler(CommandHandler("group_create", group_create))
     app.add_handler(CommandHandler("move", move_account))
     app.add_handler(CommandHandler("devices", devices))
+    app.add_handler(CommandHandler("status", account_status_command))
     app.add_handler(CommandHandler("2fa", twofa))
     app.add_handler(CommandHandler("search", search_command))
     app.add_handler(CommandHandler("settings", settings))
@@ -2380,6 +3324,7 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CallbackQueryHandler(channel_check_callback, pattern=r"^channel:"))
     app.add_handler(CallbackQueryHandler(language_callback, pattern=r"^lang:"))
     app.add_handler(CallbackQueryHandler(qr_refresh_callback, pattern=r"^qr:refresh$"))
+    app.add_handler(CallbackQueryHandler(country_picker_callback, pattern=r"^ctry:"))
     app.add_handler(CallbackQueryHandler(account_picker_callback, pattern=r"^acctpick:"))
     app.add_handler(CallbackQueryHandler(account_info_callback, pattern=r"^acctinfo:"))
     app.add_handler(CallbackQueryHandler(auto_reply_callback, pattern=r"^auto:"))
@@ -2391,6 +3336,10 @@ def main() -> None:
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(on_startup).post_shutdown(on_shutdown).build()
     register_handlers(app)
     app.add_error_handler(error_handler)
+    if not POLLING_ENABLED:
+        log.warning("Telegram polling is paused for a safe platform cutover")
+        while True:
+            time.sleep(3600)
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
